@@ -22,12 +22,14 @@ import (
 	"github.com/thezzisu/msu2driver/internal/font"
 	"github.com/thezzisu/msu2driver/internal/layout"
 	"github.com/thezzisu/msu2driver/internal/msn"
+	"github.com/thezzisu/msu2driver/internal/petpack"
 	"github.com/thezzisu/msu2driver/internal/selfupdate"
 	"github.com/thezzisu/msu2driver/internal/serialdev"
 	"github.com/thezzisu/msu2driver/internal/skills"
 	"github.com/thezzisu/msu2driver/internal/state"
 	"github.com/thezzisu/msu2driver/internal/sysmon"
 	"github.com/thezzisu/msu2driver/internal/templates"
+	"github.com/thezzisu/msu2driver/internal/touch"
 )
 
 type rootOpts struct {
@@ -158,6 +160,12 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 	var once bool
 	var dataJSON string
 	var dataFile string
+	var petPackPath string
+	touchDefault := true
+	if cfg.TouchEnabled != nil {
+		touchDefault = *cfg.TouchEnabled
+	}
+	var touchEnabled bool
 
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -187,6 +195,17 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			var petSel *petpack.Selector
+			if petPackPath != "" {
+				m, err := petpack.Load(petPackPath)
+				if err != nil {
+					return err
+				}
+				petSel = petpack.NewSelector(m, nil)
+				if !opts.jsonOut {
+					fmt.Printf("loaded pet pack %s (active=%s)\n", petPackPath, petSel.CharacterName())
+				}
+			}
 			collector := sysmon.New(40)
 			slotsDir, _ := config.SlotsDir()
 			extraBase, err := parseDataJSON(dataJSON, dataFile)
@@ -198,8 +217,19 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 			defer signal.Stop(sigCh)
 
+			touchDet := touch.New(touch.DefaultConfig())
+			var lastTouchPoll time.Time
+			var hideOverlay bool
+			var snoozed bool
+			var snoozedSig string
+			var snoozedCount int
+			var lastAlertActive bool
+			var lastAlertSig string
+			var lastAlertCount int
+
 			var lastFrame []byte
 			renderOnce := func(force bool) (int, time.Duration, string, error) {
+				now := time.Now()
 				metrics := collector.Snapshot()
 				for k, v := range extraBase {
 					metrics[k] = v
@@ -250,6 +280,50 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 					}
 				}
 
+				// Apply generic pet pack mood/pat selection when configured.
+				if petSel != nil {
+					if mood, ok := metrics["PetMood"].(string); ok {
+						if petSel.SetMood(mood) && !opts.jsonOut {
+							fmt.Printf("pet mood -> %s (%s)\n", mood, filepath.Base(petSel.ActiveImage(now)))
+						}
+					} else {
+						petSel.SetMood("idle")
+					}
+					if imgPath := petSel.ActiveImage(now); imgPath != "" {
+						// Let an explicit higher-priority slot PetImage win only if no pet pack is used.
+						metrics["PetImage"] = imgPath
+					}
+				}
+
+				// Evaluate alert snooze state (never mutates upstream source).
+				sig, count, active := alertSignature(metrics)
+				lastAlertActive, lastAlertSig, lastAlertCount = active, sig, count
+				if !active {
+					snoozed = false
+					snoozedSig = ""
+					snoozedCount = 0
+				} else if snoozed && (sig != snoozedSig || count > snoozedCount) {
+					snoozed = false
+				}
+				if snoozed {
+					metrics["Alert"] = map[string]any{"mode": "none"}
+				}
+
+				// Long-press pure pet mode: render full-screen character without bars/indicators.
+				if hideOverlay {
+					if p, ok := metrics["PetImage"].(string); ok && p != "" {
+						if im, err := layout.LoadImageFile(p); err == nil {
+							deg := opts.rotate
+							if rotOverride != nil {
+								deg = *rotOverride
+							}
+							rot := msn.RotateImage(im, deg)
+							fit := layout.FitCover(rot, msn.PanelWidth, msn.PanelHeight)
+							return sendImg(fit, "pet:pure")
+						}
+					}
+				}
+
 				t, err := templates.Load(activeTmpl)
 				if err != nil {
 					return 0, 0, activeTmpl, err
@@ -259,6 +333,38 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 					return 0, 0, activeTmpl, err
 				}
 				return sendImg(img, activeTmpl)
+			}
+
+			handleTouch := func(ev touch.Event, now time.Time) {
+				switch ev {
+				case touch.EventSingleTap:
+					if lastAlertActive && !snoozed {
+						snoozed = true
+						snoozedSig = lastAlertSig
+						snoozedCount = lastAlertCount
+						if !opts.jsonOut {
+							fmt.Printf("touch: single_tap -> dismissed alert (%s count=%d)\n", snoozedSig, snoozedCount)
+						}
+					}
+					if petSel != nil {
+						picked := petSel.TriggerPat(now, 3360*time.Millisecond)
+						if !opts.jsonOut && picked != "" {
+							fmt.Printf("touch: single_tap -> pat (%s)\n", filepath.Base(picked))
+						}
+					}
+				case touch.EventDoubleTap:
+					if petSel != nil {
+						name := petSel.SwitchCharacter()
+						if !opts.jsonOut {
+							fmt.Printf("touch: double_tap -> character %s\n", name)
+						}
+					}
+				case touch.EventLongPress:
+					hideOverlay = !hideOverlay
+					if !opts.jsonOut {
+						fmt.Printf("touch: long_press -> hide_overlay=%v\n", hideOverlay)
+					}
+				}
 			}
 
 			if once {
@@ -305,6 +411,20 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 						backoff = 1500 * time.Millisecond
 						fmt.Fprintf(os.Stderr, "reconnected on %s\n", dev.Port())
 					}
+					if touchEnabled {
+						now := time.Now()
+						if ev := touchDet.Tick(now); ev != touch.EventNone {
+							handleTouch(ev, now)
+						}
+						if now.Sub(lastTouchPoll) >= 100*time.Millisecond {
+							lastTouchPoll = now
+							if adc, err := dev.ReadADC(9); err == nil {
+								if ev := touchDet.Update(now, adc); ev != touch.EventNone {
+									handleTouch(ev, now)
+								}
+							}
+						}
+					}
 					if _, _, _, err := renderOnce(false); err != nil {
 						fmt.Fprintf(os.Stderr, "frame error (%v); closing and cooling down %s...\n", err, backoff)
 						_ = dev.Close()
@@ -321,7 +441,32 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 	cmd.Flags().BoolVar(&once, "once", false, "Render and send a single frame then exit")
 	cmd.Flags().StringVar(&dataJSON, "data", "", "Extra JSON data merged into template context")
 	cmd.Flags().StringVar(&dataFile, "data-file", "", "JSON file merged into template context")
+	cmd.Flags().StringVar(&petPackPath, "pet-pack", cfg.PetPack, "Pet pack manifest.json path for mood/pat pools")
+	cmd.Flags().BoolVar(&touchEnabled, "touch", touchDefault, "Enable capacitive touch button polling (ADC9)")
 	return cmd
+}
+
+func alertSignature(metrics map[string]any) (sig string, count int, active bool) {
+	al, ok := metrics["Alert"].(map[string]any)
+	if !ok {
+		return "", 0, false
+	}
+	mode, _ := al["mode"].(string)
+	if mode == "" || mode == "none" {
+		return "", 0, false
+	}
+	colorStr, _ := al["color"].(string)
+	if rawList, ok := metrics["Indicators"].([]any); ok && len(rawList) > 0 {
+		if first, ok := rawList[0].(map[string]any); ok {
+			switch v := first["count"].(type) {
+			case float64:
+				count = int(v)
+			case int:
+				count = v
+			}
+		}
+	}
+	return mode + "|" + colorStr, count, true
 }
 
 func newPushCmd(opts *rootOpts) *cobra.Command {

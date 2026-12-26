@@ -18,8 +18,10 @@ type Config struct {
 	Template    string `json:"template,omitempty"`
 	HWDirection *int   `json:"hw_direction,omitempty"`
 	Rotate      int    `json:"rotate,omitempty"` // software rotation: 0, 90, 180, 270
-	Interval    string `json:"interval,omitempty"`
-	FontPath    string `json:"font_path,omitempty"`
+	Interval     string `json:"interval,omitempty"`
+	FontPath     string `json:"font_path,omitempty"`
+	PetPack      string `json:"pet_pack,omitempty"`
+	TouchEnabled *bool  `json:"touch_enabled,omitempty"`
 }
 
 // ConfigDir returns the OS-appropriate configuration directory.

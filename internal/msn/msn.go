@@ -217,12 +217,15 @@ func (c *Client) ReadMU16(addr byte) (uint16, error) {
 // ReadADC reads the raw ADC channel value (channel 9 is the touch button).
 func (c *Client) ReadADC(ch byte) (uint16, error) {
 	pkt := []byte{8, ch, 0, 0, 0, 0}
-	resp, err := c.cmdAck(pkt, 500*time.Millisecond, 6)
+	resp, err := c.cmdAck(pkt, 120*time.Millisecond, 6)
 	if err != nil {
 		return 0, err
 	}
 	if len(resp) < 6 {
 		return 0, fmt.Errorf("short ReadADC(%d) reply: %x", ch, resp)
+	}
+	if resp[0] != 8 || resp[1] != ch {
+		return 0, fmt.Errorf("unexpected ReadADC(%d) header: %x", ch, resp)
 	}
 	return binary.BigEndian.Uint16(resp[4:6]), nil
 }

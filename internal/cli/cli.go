@@ -176,7 +176,11 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer dev.Close()
+			defer func() {
+				if dev != nil {
+					_ = dev.Close()
+				}
+			}()
 
 			bf, err := font.Default()
 			if err != nil {
@@ -268,8 +272,21 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 				case <-sigCh:
 					return nil
 				case <-ticker.C:
+					if dev == nil {
+						nd, err := openDevice(opts)
+						if err != nil {
+							fmt.Fprintf(os.Stderr, "reconnect failed: %v\n", err)
+							time.Sleep(500 * time.Millisecond)
+							continue
+						}
+						dev = nd
+						fmt.Fprintf(os.Stderr, "reconnected on %s\n", dev.Port())
+					}
 					if _, _, _, err := renderOnce(); err != nil {
-						return err
+						fmt.Fprintf(os.Stderr, "frame error (%v); reconnecting...\n", err)
+						_ = dev.Close()
+						dev = nil
+						time.Sleep(300 * time.Millisecond)
 					}
 				}
 			}

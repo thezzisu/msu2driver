@@ -6,14 +6,16 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
-	_ "image/gif"
+	"image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"text/template"
+	"time"
 
 	"github.com/thezzisu/msu2driver/internal/font"
 	"github.com/thezzisu/msu2driver/internal/msn"
@@ -201,7 +203,7 @@ func drawBoxChrome(dst *image.RGBA, r image.Rectangle, n Node) {
 			fillRect(dst, r, c)
 		}
 	}
-	if n.Border != "" {
+	if n.Border != "" && n.Type != "bar" {
 		if c, err := ParseColor(n.Border); err == nil {
 			strokeRect(dst, r, c)
 		}
@@ -371,7 +373,7 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 		if p == "" {
 			return
 		}
-		im, err := LoadImageFile(p)
+		im, err := loadAnimatedFrame(p)
 		if err != nil {
 			return
 		}
@@ -694,15 +696,109 @@ func drawLine(dst *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
 	}
 }
 
-// LoadImageFile decodes a PNG, JPEG, or GIF image from disk.
+type cachedMedia struct {
+	modTime time.Time
+	frames  []image.Image
+	delays  []time.Duration
+	total   time.Duration
+}
+
+var (
+	mediaCacheMu sync.Mutex
+	mediaCache   = map[string]*cachedMedia{}
+)
+
+// LoadImageFile decodes a PNG, JPEG, or GIF image from disk (first frame for GIF).
 func LoadImageFile(path string) (image.Image, error) {
-	f, err := os.Open(path)
+	cm, err := loadCachedMedia(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	im, _, err := image.Decode(f)
-	return im, err
+	return cm.frames[0], nil
+}
+
+// loadAnimatedFrame returns the current frame for animated GIFs based on wall clock.
+func loadAnimatedFrame(path string) (image.Image, error) {
+	cm, err := loadCachedMedia(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(cm.frames) == 1 || cm.total <= 0 {
+		return cm.frames[0], nil
+	}
+	pos := time.Duration(time.Now().UnixNano()) % cm.total
+	var acc time.Duration
+	for i, d := range cm.delays {
+		acc += d
+		if pos < acc {
+			return cm.frames[i], nil
+		}
+	}
+	return cm.frames[len(cm.frames)-1], nil
+}
+
+func loadCachedMedia(path string) (*cachedMedia, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	mediaCacheMu.Lock()
+	if cm, ok := mediaCache[path]; ok && cm.modTime.Equal(st.ModTime()) {
+		mediaCacheMu.Unlock()
+		return cm, nil
+	}
+	mediaCacheMu.Unlock()
+
+	var cm *cachedMedia
+	if strings.HasSuffix(strings.ToLower(path), ".gif") {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		g, err := gif.DecodeAll(f)
+		if err != nil {
+			return nil, err
+		}
+		if len(g.Image) == 0 {
+			return nil, fmt.Errorf("gif %s has no frames", path)
+		}
+		bounds := image.Rect(0, 0, g.Config.Width, g.Config.Height)
+		canvas := image.NewRGBA(bounds)
+		cm = &cachedMedia{
+			modTime: st.ModTime(),
+			frames:  make([]image.Image, 0, len(g.Image)),
+			delays:  make([]time.Duration, 0, len(g.Image)),
+		}
+		for i, src := range g.Image {
+			draw.Draw(canvas, src.Bounds(), src, src.Bounds().Min, draw.Over)
+			snap := image.NewRGBA(bounds)
+			draw.Draw(snap, bounds, canvas, image.Point{}, draw.Src)
+			cm.frames = append(cm.frames, snap)
+			d := 100 * time.Millisecond
+			if i < len(g.Delay) && g.Delay[i] > 0 {
+				d = time.Duration(g.Delay[i]) * 10 * time.Millisecond
+			}
+			cm.delays = append(cm.delays, d)
+			cm.total += d
+		}
+	} else {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		im, _, err := image.Decode(f)
+		if err != nil {
+			return nil, err
+		}
+		cm = &cachedMedia{modTime: st.ModTime(), frames: []image.Image{im}}
+	}
+
+	mediaCacheMu.Lock()
+	mediaCache[path] = cm
+	mediaCacheMu.Unlock()
+	return cm, nil
 }
 
 // FitCover scales and center-crops src to fill width x height using nearest-neighbor/bilinear sampling.

@@ -124,15 +124,15 @@ root:
 	if px.R < 200 || px.G > 160 {
 		t.Fatalf("expected blink edge pixel near #f38ba8, got %+v", px)
 	}
-	// Mid-ramp frame should be softer than peak (anti-tearing trapezoid).
-	rampImg, err := tmpl.Render(map[string]any{
-		"NowMs": int64(36),
+	// Blink OFF phase should leave edge un-tinted.
+	offImg, err := tmpl.Render(map[string]any{
+		"NowMs": int64(450),
 		"Alert": AlertSpec{Mode: "blink", Color: "#f38ba8", PeriodMs: 600, Thickness: 2},
 	}, nil, nil, false)
 	if err != nil {
-		t.Fatalf("Render ramp error: %v", err)
+		t.Fatalf("Render off error: %v", err)
 	}
-	if rpx := rampImg.RGBAAt(0, 0); rpx.R >= px.R || rpx.R <= 20 {
-		t.Fatalf("expected ramp edge between bg and peak, got %+v (peak %+v)", rpx, px)
+	if opx := offImg.RGBAAt(0, 0); opx.R > 40 {
+		t.Fatalf("expected blink OFF edge near bg, got %+v", opx)
 	}
 }

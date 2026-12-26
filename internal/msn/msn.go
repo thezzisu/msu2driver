@@ -29,11 +29,13 @@ type SFREntry struct {
 
 // Client speaks the factory MSN 6-byte command protocol over a serial port.
 type Client struct {
-	portName string
-	port     serial.Port
-	Version  int
-	Width    int
-	Height   int
+	portName   string
+	port       serial.Port
+	Version    int
+	Width      int
+	Height     int
+	hasBorder  bool
+	lastBorder uint16
 }
 
 // Open connects to the specified serial port using the given baud rate.
@@ -341,14 +343,29 @@ func (c *Client) FillColor(x, y, w, h uint16, rgb565 uint16) error {
 	pkt := make([]byte, 0, 18)
 	pkt = appendSetWindowCmds(pkt, x, y, w, h)
 	pkt = append(pkt, 2, 3, 11, byte(rgb565>>8), byte(rgb565), 0)
-	resp, err := c.cmdAck(pkt, time.Second, 2)
-	if err != nil {
+	_ = c.port.ResetInputBuffer()
+	if err := c.writeAll(pkt); err != nil {
 		return err
 	}
-	if len(resp) < 2 || resp[0] != 2 || resp[1] != 3 {
-		return fmt.Errorf("FillColor failed: %x", resp)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var acc []byte
+	tmp := make([]byte, 64)
+	for time.Now().Before(deadline) {
+		n, err := c.port.Read(tmp)
+		if n > 0 {
+			acc = append(acc, tmp[:n]...)
+			if bytes.Contains(acc, []byte{2, 3}) {
+				return nil
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			time.Sleep(500 * time.Microsecond)
+		}
 	}
-	return nil
+	return fmt.Errorf("FillColor failed: %x", acc)
 }
 
 // SetWindow selects the active drawing rectangle (LCD_ADD).
@@ -389,9 +406,27 @@ func appendSetWindowCmds(dst []byte, x, y, w, h uint16) []byte {
 }
 
 // WriteImage converts img (expected 160x80 after any software rotation) and streams it to the panel.
+// If the frame carries a uniform solid 2px border that differs from the previous frame, all four
+// edges are fast-filled first (~3.5ms total via FillColor) so the border flips simultaneously
+// instead of tearing across the 32ms rolling scan.
 func (c *Client) WriteImage(img image.Image, compress bool) (int, time.Duration, error) {
 	t0 := time.Now()
 	rgb565 := ImageToRGB565(img, PanelWidth, PanelHeight)
+	if col, ok := uniformBorder565(rgb565, PanelWidth, PanelHeight, 2); ok {
+		if !c.hasBorder || col != c.lastBorder {
+			if err := c.fillBorder(2, col); err == nil {
+				c.hasBorder = true
+				c.lastBorder = col
+			}
+		}
+	} else if c.hasBorder {
+		// Transitioning off a uniform border: snap all 4 edges back to the frame's
+		// corner color first (~3.5ms) so OFF feels simultaneous too, then full frame
+		// restores any edge artwork/bars cleanly.
+		bg := uint16(rgb565[0])<<8 | uint16(rgb565[1])
+		_ = c.fillBorder(2, bg)
+		c.hasBorder = false
+	}
 	payload := EncodeFrame(rgb565, compress, false)
 	if err := c.SetWindow(0, 0, PanelWidth, PanelHeight); err != nil {
 		return 0, 0, err
@@ -401,6 +436,45 @@ func (c *Client) WriteImage(img image.Image, compress bool) (int, time.Duration,
 	}
 	_ = c.port.Drain()
 	return len(payload), time.Since(t0), nil
+}
+
+func (c *Client) fillBorder(th uint16, rgb565 uint16) error {
+	if err := c.FillColor(0, 0, PanelWidth, th, rgb565); err != nil {
+		return err
+	}
+	if err := c.FillColor(0, PanelHeight-th, PanelWidth, th, rgb565); err != nil {
+		return err
+	}
+	if err := c.FillColor(0, th, th, PanelHeight-2*th, rgb565); err != nil {
+		return err
+	}
+	return c.FillColor(PanelWidth-th, th, th, PanelHeight-2*th, rgb565)
+}
+
+func uniformBorder565(rgb565 []byte, w, h, th int) (uint16, bool) {
+	if len(rgb565) < w*h*2 || th <= 0 || th*2 >= w || th*2 >= h {
+		return 0, false
+	}
+	px := func(x, y int) uint16 {
+		i := (y*w + x) * 2
+		return uint16(rgb565[i])<<8 | uint16(rgb565[i+1])
+	}
+	ref := px(0, 0)
+	for x := 0; x < w; x++ {
+		for y := 0; y < th; y++ {
+			if px(x, y) != ref || px(x, h-1-y) != ref {
+				return 0, false
+			}
+		}
+	}
+	for y := th; y < h-th; y++ {
+		for x := 0; x < th; x++ {
+			if px(x, y) != ref || px(w-1-x, y) != ref {
+				return 0, false
+			}
+		}
+	}
+	return ref, true
 }
 
 // RGBTo565 converts 8-bit RGB channels to big-endian RGB565 uint16.

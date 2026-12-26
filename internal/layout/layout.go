@@ -449,16 +449,11 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 		var alpha float64
 		switch al.Mode {
 		case "blink":
-			// Fast-ramp trapezoid pulse: stays urgent & sharp while softening single-frame
-			// rolling-scan tearing on single-buffered SPI LCDs.
-			switch {
-			case phase < 0.12:
-				alpha = (phase / 0.12) * 0.94
-			case phase < 0.38:
-				alpha = 0.94
-			case phase < 0.52:
-				alpha = ((0.52 - phase) / 0.14) * 0.94
-			default:
+			// Solid opaque flash so msn's uniform-border FillColor fast-path fires all
+			// four edges simultaneously (~3.5ms total, eliminating rolling-scan marquee).
+			if phase < 0.45 {
+				alpha = 1.0
+			} else {
 				alpha = 0.0
 			}
 		case "breathe":

@@ -55,11 +55,101 @@ func (s Source) EffectivePriority() int {
 	return *s.Priority
 }
 
-// Character declares a pet character with mood-to-GIF pools.
+// Character declares a pet character with mood-to-media pools and an optional recommended theme.
 type Character struct {
 	Name   string              `yaml:"-" json:"name"`
+	Theme  string              `yaml:"theme,omitempty" json:"theme,omitempty"`
 	Moods  map[string][]string `yaml:"moods,omitempty" json:"moods,omitempty"`
 	Origin string              `yaml:"-" json:"origin,omitempty"`
+}
+
+// Theme defines a visual color palette for views without coupling to business semantics.
+type Theme struct {
+	Name       string `yaml:"-" json:"name"`
+	Scheme     string `yaml:"scheme,omitempty" json:"scheme,omitempty"` // dark | light
+	Background string `yaml:"background,omitempty" json:"background,omitempty"`
+	Panel      string `yaml:"panel,omitempty" json:"panel,omitempty"`
+	Scrim      string `yaml:"scrim,omitempty" json:"scrim,omitempty"`
+	Divider    string `yaml:"divider,omitempty" json:"divider,omitempty"`
+	Track      string `yaml:"track,omitempty" json:"track,omitempty"`
+	CPULabel   string `yaml:"cpu_label,omitempty" json:"cpu_label,omitempty"`
+	CPUBar     string `yaml:"cpu_bar,omitempty" json:"cpu_bar,omitempty"`
+	CPUBorder  string `yaml:"cpu_border,omitempty" json:"cpu_border,omitempty"`
+	GPULabel   string `yaml:"gpu_label,omitempty" json:"gpu_label,omitempty"`
+	GPUBar     string `yaml:"gpu_bar,omitempty" json:"gpu_bar,omitempty"`
+	GPUBorder  string `yaml:"gpu_border,omitempty" json:"gpu_border,omitempty"`
+	MEMLabel   string `yaml:"mem_label,omitempty" json:"mem_label,omitempty"`
+	MEMBar     string `yaml:"mem_bar,omitempty" json:"mem_bar,omitempty"`
+	MEMBorder  string `yaml:"mem_border,omitempty" json:"mem_border,omitempty"`
+	Origin     string `yaml:"-" json:"origin,omitempty"`
+}
+
+// ApplyInto writes theme palette variables into a render data map (without clobbering explicit overrides).
+func (t Theme) ApplyInto(dst map[string]any) {
+	scheme := t.Scheme
+	if scheme != "light" {
+		scheme = "dark"
+	}
+	dst["ThemeName"] = t.Name
+	dst["ThemeScheme"] = scheme
+	dst["ThemeBg"] = t.Background
+	dst["ThemePanel"] = t.Panel
+	dst["ThemeScrim"] = t.Scrim
+	dst["ThemeDivider"] = t.Divider
+	dst["ThemeTrack"] = t.Track
+	dst["ThemeCPULabel"] = t.CPULabel
+	dst["ThemeCPUBar"] = t.CPUBar
+	dst["ThemeCPUBorder"] = t.CPUBorder
+	dst["ThemeGPULabel"] = t.GPULabel
+	dst["ThemeGPUBar"] = t.GPUBar
+	dst["ThemeGPUBorder"] = t.GPUBorder
+	dst["ThemeMEMLabel"] = t.MEMLabel
+	dst["ThemeMEMBar"] = t.MEMBar
+	dst["ThemeMEMBorder"] = t.MEMBorder
+}
+
+// BuiltInThemes returns the default dark and light palettes.
+func BuiltInThemes() map[string]Theme {
+	return map[string]Theme{
+		"dark": {
+			Name:       "dark",
+			Scheme:     "dark",
+			Background: "#0b1626",
+			Panel:      "#09111e",
+			Scrim:      "#09111eb8",
+			Divider:    "#334155",
+			Track:      "#0b162690",
+			CPULabel:   "#5eead4",
+			CPUBar:     "#38bdf8",
+			CPUBorder:  "#38bdf888",
+			GPULabel:   "#f472b6",
+			GPUBar:     "#f472b6",
+			GPUBorder:  "#f472b688",
+			MEMLabel:   "#93c5fd",
+			MEMBar:     "#60a5fa",
+			MEMBorder:  "#60a5fa88",
+			Origin:     "built-in",
+		},
+		"light": {
+			Name:       "light",
+			Scheme:     "light",
+			Background: "#eef4fb",
+			Panel:      "#f7fafe",
+			Scrim:      "#eef4fbd8",
+			Divider:    "#cbd5e1",
+			Track:      "#dce6f2",
+			CPULabel:   "#0d9488",
+			CPUBar:     "#0284c7",
+			CPUBorder:  "#0284c788",
+			GPULabel:   "#db2777",
+			GPUBar:     "#ec4899",
+			GPUBorder:  "#ec489988",
+			MEMLabel:   "#1d4ed8",
+			MEMBar:     "#3b82f6",
+			MEMBorder:  "#3b82f688",
+			Origin:     "built-in",
+		},
+	}
 }
 
 // View holds a named YAML layout definition stored verbatim as raw YAML bytes plus its origin.
@@ -74,10 +164,35 @@ type Config struct {
 	Device          Device               `json:"device"`
 	ActiveView      string               `json:"active_view,omitempty"`
 	ActiveCharacter string               `json:"active_character,omitempty"`
+	ActiveTheme     string               `json:"active_theme,omitempty"` // auto | dark | light | <custom>
 	Sources         map[string]Source    `json:"sources,omitempty"`
 	Characters      map[string]Character `json:"characters,omitempty"`
+	Themes          map[string]Theme     `json:"themes,omitempty"`
 	Views           map[string]View      `json:"views,omitempty"`
 	Files           []string             `json:"files,omitempty"` // load order
+}
+
+// ResolveTheme picks the effective theme: explicit override > cfg.ActiveTheme > character.Theme > "dark".
+func (c Config) ResolveTheme(override, charName string) Theme {
+	name := override
+	if name == "" {
+		name = c.ActiveTheme
+	}
+	if name == "" || name == "auto" {
+		if ch, ok := c.Characters[charName]; ok && ch.Theme != "" {
+			name = ch.Theme
+		} else {
+			name = "dark"
+		}
+	}
+	if t, ok := c.Themes[name]; ok {
+		return t
+	}
+	builtins := BuiltInThemes()
+	if t, ok := builtins[name]; ok {
+		return t
+	}
+	return builtins["dark"]
 }
 
 // Default returns a baseline Config with safe defaults.
@@ -88,10 +203,12 @@ func Default() Config {
 			Rotate:   0,
 			Interval: "40ms",
 		},
-		ActiveView: "sys-bars",
-		Sources:    map[string]Source{},
-		Characters: map[string]Character{},
-		Views:      map[string]View{},
+		ActiveView:  "sys-bars",
+		ActiveTheme: "auto",
+		Sources:     map[string]Source{},
+		Characters:  map[string]Character{},
+		Themes:      BuiltInThemes(),
+		Views:       map[string]View{},
 	}
 }
 
@@ -197,16 +314,37 @@ type rawSource struct {
 }
 
 type rawCharacter struct {
+	Theme *string             `yaml:"theme"`
 	Moods map[string][]string `yaml:"moods"`
+}
+
+type rawTheme struct {
+	Scheme     *string `yaml:"scheme"`
+	Background *string `yaml:"background"`
+	Panel      *string `yaml:"panel"`
+	Scrim      *string `yaml:"scrim"`
+	Divider    *string `yaml:"divider"`
+	Track      *string `yaml:"track"`
+	CPULabel   *string `yaml:"cpu_label"`
+	CPUBar     *string `yaml:"cpu_bar"`
+	CPUBorder  *string `yaml:"cpu_border"`
+	GPULabel   *string `yaml:"gpu_label"`
+	GPUBar     *string `yaml:"gpu_bar"`
+	GPUBorder  *string `yaml:"gpu_border"`
+	MEMLabel   *string `yaml:"mem_label"`
+	MEMBar     *string `yaml:"mem_bar"`
+	MEMBorder  *string `yaml:"mem_border"`
 }
 
 type rawFile struct {
 	Device          *rawDevice              `yaml:"device"`
 	ActiveView      *string                 `yaml:"active_view"`
 	ActiveCharacter *string                 `yaml:"active_character"`
+	ActiveTheme     *string                 `yaml:"active_theme"`
 	Imports         []string                `yaml:"imports"`
 	Sources         map[string]rawSource    `yaml:"sources"`
 	Characters      map[string]rawCharacter `yaml:"characters"`
+	Themes          map[string]rawTheme     `yaml:"themes"`
 	Views           map[string]yaml.Node    `yaml:"views"`
 }
 
@@ -214,9 +352,11 @@ var allowedTopKeys = map[string]bool{
 	"device":           true,
 	"active_view":      true,
 	"active_character": true,
+	"active_theme":     true,
 	"imports":          true,
 	"sources":          true,
 	"characters":       true,
+	"themes":           true,
 	"views":            true,
 }
 
@@ -400,6 +540,9 @@ func loadRecursive(path string, cfg *Config, active, loaded map[string]bool) err
 	if rf.ActiveCharacter != nil {
 		cfg.ActiveCharacter = *rf.ActiveCharacter
 	}
+	if rf.ActiveTheme != nil {
+		cfg.ActiveTheme = *rf.ActiveTheme
+	}
 
 	// sources.<name>: field-level shallow merge.
 	for name, rs := range rf.Sources {
@@ -455,6 +598,9 @@ func loadRecursive(path string, cfg *Config, active, loaded map[string]bool) err
 	for name, rc := range rf.Characters {
 		cur := cfg.Characters[name]
 		cur.Name = name
+		if rc.Theme != nil {
+			cur.Theme = *rc.Theme
+		}
 		if cur.Moods == nil {
 			cur.Moods = map[string][]string{}
 		}
@@ -470,6 +616,59 @@ func loadRecursive(path string, cfg *Config, active, loaded map[string]bool) err
 		}
 		cur.Origin = canon
 		cfg.Characters[name] = cur
+	}
+
+	// themes.<name>: field-level shallow merge.
+	for name, rt := range rf.Themes {
+		cur := cfg.Themes[name]
+		cur.Name = name
+		if rt.Scheme != nil {
+			cur.Scheme = *rt.Scheme
+		}
+		if rt.Background != nil {
+			cur.Background = *rt.Background
+		}
+		if rt.Panel != nil {
+			cur.Panel = *rt.Panel
+		}
+		if rt.Scrim != nil {
+			cur.Scrim = *rt.Scrim
+		}
+		if rt.Divider != nil {
+			cur.Divider = *rt.Divider
+		}
+		if rt.Track != nil {
+			cur.Track = *rt.Track
+		}
+		if rt.CPULabel != nil {
+			cur.CPULabel = *rt.CPULabel
+		}
+		if rt.CPUBar != nil {
+			cur.CPUBar = *rt.CPUBar
+		}
+		if rt.CPUBorder != nil {
+			cur.CPUBorder = *rt.CPUBorder
+		}
+		if rt.GPULabel != nil {
+			cur.GPULabel = *rt.GPULabel
+		}
+		if rt.GPUBar != nil {
+			cur.GPUBar = *rt.GPUBar
+		}
+		if rt.GPUBorder != nil {
+			cur.GPUBorder = *rt.GPUBorder
+		}
+		if rt.MEMLabel != nil {
+			cur.MEMLabel = *rt.MEMLabel
+		}
+		if rt.MEMBar != nil {
+			cur.MEMBar = *rt.MEMBar
+		}
+		if rt.MEMBorder != nil {
+			cur.MEMBorder = *rt.MEMBorder
+		}
+		cur.Origin = canon
+		cfg.Themes[name] = cur
 	}
 
 	// views.<name>: replace whole view definition.

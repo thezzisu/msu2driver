@@ -259,6 +259,8 @@ func newRunCmd(opts *rootOpts, cfg config.Config, cfgErr error) *cobra.Command {
 	var daemon bool
 	var noReplace bool
 	var configFile string
+	var charOverride string
+	var themeOverride string
 
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -384,9 +386,14 @@ func newRunCmd(opts *rootOpts, cfg config.Config, cfgErr error) *cobra.Command {
 
 			var petSel *petpack.Selector
 			if len(cfg.Characters) > 0 {
-				petSel = petpack.NewSelector(cfg.Characters, cfg.ActiveCharacter, nil)
+				initChar := cfg.ActiveCharacter
+				if charOverride != "" {
+					initChar = charOverride
+				}
+				petSel = petpack.NewSelector(cfg.Characters, initChar, nil)
 				if !opts.jsonOut {
-					fmt.Printf("loaded %d character(s) (active=%s)\n", len(cfg.Characters), petSel.CharacterName())
+					initTheme := cfg.ResolveTheme(themeOverride, petSel.CharacterName())
+					fmt.Printf("loaded %d character(s) (active=%s, theme=%s/%s)\n", len(cfg.Characters), petSel.CharacterName(), initTheme.Name, initTheme.Scheme)
 				}
 			}
 
@@ -400,11 +407,23 @@ func newRunCmd(opts *rootOpts, cfg config.Config, cfgErr error) *cobra.Command {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
+			activeCharName := cfg.ActiveCharacter
+			if petSel != nil {
+				activeCharName = petSel.CharacterName()
+			}
+			initTheme := cfg.ResolveTheme(themeOverride, activeCharName)
+			initCtx := sources.ContextInfo{
+				Theme:     initTheme.Name,
+				Scheme:    initTheme.Scheme,
+				View:      tmplName,
+				Character: activeCharName,
+			}
+
 			srcMgr := sources.New(func(format string, args ...any) {
 				fmt.Fprintf(os.Stderr, format+"\n", args...)
 			})
 			if !once && len(cfg.Sources) > 0 {
-				srcMgr.Start(ctx, cfg.Sources)
+				srcMgr.StartWithContext(ctx, cfg.Sources, initCtx)
 				defer srcMgr.Stop()
 			}
 
@@ -487,6 +506,23 @@ func newRunCmd(opts *rootOpts, cfg config.Config, cfgErr error) *cobra.Command {
 					}
 				}
 
+				curChar := activeCharName
+				if petSel != nil {
+					curChar = petSel.CharacterName()
+				}
+				curThemeReq := themeOverride
+				if pt, ok := metrics["PetTheme"].(string); ok && pt != "" {
+					curThemeReq = pt
+				}
+				curTheme := cfg.ResolveTheme(curThemeReq, curChar)
+				curTheme.ApplyInto(metrics)
+				srcMgr.UpdateContext(sources.ContextInfo{
+					Theme:     curTheme.Name,
+					Scheme:    curTheme.Scheme,
+					View:      activeTmpl,
+					Character: curChar,
+				})
+
 				t, err := loadViewTemplate(cfg, activeTmpl)
 				if err != nil {
 					return 0, 0, activeTmpl, err
@@ -564,6 +600,8 @@ func newRunCmd(opts *rootOpts, cfg config.Config, cfgErr error) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&tmplName, "view", "t", cfg.ActiveView, "View/template name or YAML path")
 	cmd.Flags().StringVar(&tmplName, "template", cfg.ActiveView, "Alias for --view")
+	cmd.Flags().StringVar(&charOverride, "character", "", "Override active_character from config.yml")
+	cmd.Flags().StringVar(&themeOverride, "theme", "", "Override active_theme (auto, dark, light, or custom)")
 	cmd.Flags().StringVar(&configFile, "config", "", "Path to unified config.yml entrypoint")
 	cmd.Flags().DurationVar(&interval, "interval", cfg.ParseInterval(), "Refresh interval")
 	cmd.Flags().BoolVar(&once, "once", false, "Render and send a single frame then exit")
@@ -650,8 +688,8 @@ func newConfigCmd(opts *rootOpts) *cobra.Command {
 			if opts.jsonOut {
 				return emitJSON(cfg)
 			}
-			fmt.Printf("active_view: %s\nactive_character: %s\ndevice: baud=%d rotate=%d interval=%s\n",
-				cfg.ActiveView, cfg.ActiveCharacter, cfg.Device.BaudRate, cfg.Device.Rotate, cfg.Device.Interval)
+			fmt.Printf("active_view: %s\nactive_character: %s\nactive_theme: %s\ndevice: baud=%d rotate=%d interval=%s\n",
+				cfg.ActiveView, cfg.ActiveCharacter, cfg.ActiveTheme, cfg.Device.BaudRate, cfg.Device.Rotate, cfg.Device.Interval)
 			names := make([]string, 0, len(cfg.Sources))
 			for k := range cfg.Sources {
 				names = append(names, k)

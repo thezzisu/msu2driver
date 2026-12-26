@@ -106,7 +106,7 @@ func (t *Template) Validate() error {
 	default:
 		return fmt.Errorf("invalid rotate %d (allowed: 0, 90, 180, 270)", t.Rotate)
 	}
-	if t.Background != "" {
+	if t.Background != "" && !strings.Contains(t.Background, "{{") {
 		if _, err := ParseColor(t.Background); err != nil {
 			return fmt.Errorf("background: %w", err)
 		}
@@ -133,15 +133,17 @@ func validateNode(n Node, path string) error {
 		{"border", n.Border},
 		{"track_color", n.TrackColor},
 	} {
-		if field.val != "" {
+		if field.val != "" && !strings.Contains(field.val, "{{") {
 			if _, err := ParseColor(field.val); err != nil {
 				return fmt.Errorf("%s.%s: %w", path, field.name, err)
 			}
 		}
 	}
 	for i, r := range n.Rules {
-		if _, err := ParseColor(r.Color); err != nil {
-			return fmt.Errorf("%s.rules[%d].color: %w", path, i, err)
+		if !strings.Contains(r.Color, "{{") {
+			if _, err := ParseColor(r.Color); err != nil {
+				return fmt.Errorf("%s.rules[%d].color: %w", path, i, err)
+			}
 		}
 	}
 	for i, ch := range n.Children {
@@ -168,8 +170,10 @@ func (t *Template) Render(data map[string]any, bf *font.BitmapFont, rotateOverri
 	}
 	canvas := image.NewRGBA(image.Rect(0, 0, t.Width, t.Height))
 	bg := color.RGBA{10, 14, 22, 255}
-	if t.Background != "" {
-		bg, _ = ParseColor(t.Background)
+	if bgStr := evalText(t.Background, data); bgStr != "" {
+		if c, err := ParseColor(bgStr); err == nil {
+			bg = c
+		}
 	}
 	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{bg}, image.Point{}, draw.Src)
 
@@ -205,14 +209,14 @@ func pad4(p []int) (top, right, bottom, left int) {
 	}
 }
 
-func drawBoxChrome(dst *image.RGBA, r image.Rectangle, n Node) {
+func drawBoxChrome(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any) {
 	if n.Background != "" {
-		if c, err := ParseColor(n.Background); err == nil {
+		if c, err := ParseColor(evalText(n.Background, data)); err == nil {
 			fillRect(dst, r, c)
 		}
 	}
 	if n.Border != "" && n.Type != "bar" {
-		if c, err := ParseColor(n.Border); err == nil {
+		if c, err := ParseColor(evalText(n.Border, data)); err == nil {
 			strokeRect(dst, r, c)
 		}
 	}
@@ -222,7 +226,7 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 	if r.Empty() {
 		return
 	}
-	drawBoxChrome(dst, r, n)
+	drawBoxChrome(dst, r, n, data)
 	pt, pr, pb, pl := pad4(n.Padding)
 	inner := image.Rect(r.Min.X+pl, r.Min.Y+pt, r.Max.X-pr, r.Max.Y-pb)
 	if inner.Empty() {
@@ -276,14 +280,14 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 		}
 		track := color.RGBA{26, 36, 52, 255}
 		if n.TrackColor != "" {
-			if c, err := ParseColor(n.TrackColor); err == nil {
+			if c, err := ParseColor(evalText(n.TrackColor, data)); err == nil {
 				track = c
 			}
 		}
 		fill := resolveColor(n.Color, color.RGBA{80, 220, 140, 255}, n.Value, n.Rules, data)
 		border := color.RGBA{55, 70, 92, 255}
 		if n.Border != "" {
-			if c, err := ParseColor(n.Border); err == nil {
+			if c, err := ParseColor(evalText(n.Border, data)); err == nil {
 				border = c
 			}
 		}
@@ -315,7 +319,7 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 		}
 		col := resolveColor(n.Color, color.RGBA{56, 189, 248, 255}, "", n.Rules, data)
 		if n.TrackColor != "" {
-			if tc, err := ParseColor(n.TrackColor); err == nil {
+			if tc, err := ParseColor(evalText(n.TrackColor, data)); err == nil {
 				fillRect(dst, inner, tc)
 			}
 		}
@@ -717,7 +721,7 @@ func extractSeries(key string, data map[string]any) []float64 {
 func resolveColor(base string, fallback color.RGBA, valueExpr string, rules []ColorRule, data map[string]any) color.RGBA {
 	col := fallback
 	if base != "" {
-		if c, err := ParseColor(base); err == nil {
+		if c, err := ParseColor(evalText(base, data)); err == nil {
 			col = c
 		}
 	}
@@ -734,7 +738,7 @@ func resolveColor(base string, fallback color.RGBA, valueExpr string, rules []Co
 			ok = false
 		}
 		if ok {
-			if c, err := ParseColor(r.Color); err == nil {
+			if c, err := ParseColor(evalText(r.Color, data)); err == nil {
 				col = c
 			}
 		}
@@ -1103,7 +1107,8 @@ func loadCachedMedia(path string) (*cachedMedia, error) {
 	mediaCacheMu.Unlock()
 
 	var cm *cachedMedia
-	if strings.HasSuffix(strings.ToLower(path), ".gif") {
+	lower := strings.ToLower(path)
+	if strings.HasSuffix(lower, ".gif") {
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, err
@@ -1134,6 +1139,24 @@ func loadCachedMedia(path string) (*cachedMedia, error) {
 			}
 			cm.delays = append(cm.delays, d)
 			cm.total += d
+		}
+	} else if strings.HasSuffix(lower, ".apng") || strings.HasSuffix(lower, ".png") {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if isAPNG(raw) {
+			cm, err = decodeAPNG(raw)
+			if err != nil {
+				return nil, err
+			}
+			cm.modTime = st.ModTime()
+		} else {
+			im, _, err := image.Decode(bytes.NewReader(raw))
+			if err != nil {
+				return nil, err
+			}
+			cm = &cachedMedia{modTime: st.ModTime(), frames: []image.Image{im}}
 		}
 	} else {
 		f, err := os.Open(path)

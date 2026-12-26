@@ -1,9 +1,9 @@
 name: pet-portrait
-description: Full-height 80x160 character portrait with auto-sizing translucent indicators, CPU/GPU/MEM bars, and edge alerts
+description: Full-height 80x160 character portrait with auto-sizing translucent indicators, CPU/GPU/MEM bars, theme support, and edge alerts
 width: 80
 height: 160
 rotate: 90
-background: "#0b1626"
+background: "{{.ThemeBg}}"
 root:
   type: stack
   children:
@@ -14,7 +14,7 @@ root:
         - type: spacer
           flex: 1
         - type: column
-          background: "#09111eb8"
+          background: "{{.ThemeScrim}}"
           padding: [2, 1, 1, 2]
           gap: 1
           children:
@@ -28,14 +28,14 @@ root:
                 - type: text
                   text: "CPU"
                   width: 18
-                  color: "#5eead4"
+                  color: "{{.ThemeCPULabel}}"
                 - type: bar
                   flex: 1
                   height: 7
                   value: "{{.CPU}}"
-                  color: "#38bdf8"
-                  track_color: "#0b162690"
-                  border: "#38bdf888"
+                  color: "{{.ThemeCPUBar}}"
+                  track_color: "{{.ThemeTrack}}"
+                  border: "{{.ThemeCPUBorder}}"
                   rules:
                     - gte: 75
                       color: "#ffaf41"
@@ -48,14 +48,14 @@ root:
                 - type: text
                   text: "GPU"
                   width: 18
-                  color: "#f472b6"
+                  color: "{{.ThemeGPULabel}}"
                 - type: bar
                   flex: 1
                   height: 7
                   value: "{{.GPU}}"
-                  color: "#f472b6"
-                  track_color: "#0b162690"
-                  border: "#f472b688"
+                  color: "{{.ThemeGPUBar}}"
+                  track_color: "{{.ThemeTrack}}"
+                  border: "{{.ThemeGPUBorder}}"
                   rules:
                     - gte: 80
                       color: "#ffaf41"
@@ -68,14 +68,14 @@ root:
                 - type: text
                   text: "MEM"
                   width: 18
-                  color: "#93c5fd"
+                  color: "{{.ThemeMEMLabel}}"
                 - type: bar
                   flex: 1
                   height: 7
                   value: "{{.MEM}}"
-                  color: "#60a5fa"
-                  track_color: "#0b162690"
-                  border: "#60a5fa88"
+                  color: "{{.ThemeMEMBar}}"
+                  track_color: "{{.ThemeTrack}}"
+                  border: "{{.ThemeMEMBorder}}"
                   rules:
                     - gte: 85
                       color: "#ffaf41"

@@ -1,9 +1,10 @@
 package sources
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"testing"
 	"time"
@@ -18,10 +19,19 @@ func TestHelperProcess(t *testing.T) {
 	}
 	switch mode {
 	case "stream":
-		fmt.Println(`{"PetMood":"attention","val":1}`)
+		fmt.Printf(`{"PetMood":"attention","val":1,"scheme":%q}`+"\n", os.Getenv("MSU2_COLOR_SCHEME"))
 		fmt.Println(`{"PetMood":"done_high","val":2}`)
-		// Block until stdin closes (graceful EOF).
-		_, _ = io.Copy(io.Discard, os.Stdin)
+		// Echo scheme updates received via stdin NDJSON until EOF.
+		sc := bufio.NewScanner(os.Stdin)
+		for sc.Scan() {
+			var msg struct {
+				Type   string `json:"type"`
+				Scheme string `json:"scheme"`
+			}
+			if json.Unmarshal(sc.Bytes(), &msg) == nil && msg.Type == "context" {
+				fmt.Printf(`{"PetMood":"done_high","val":2,"scheme":%q}`+"\n", msg.Scheme)
+			}
+		}
 		os.Exit(0)
 	case "poll":
 		fmt.Println(`{"poll_ok":true,"val":99}`)
@@ -40,7 +50,7 @@ func TestStreamAndPollAndTTL(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	mgr.Start(ctx, map[string]config.Source{
+	mgr.StartWithContext(ctx, map[string]config.Source{
 		"s1": {
 			Name:     "s1",
 			Mode:     "stream",
@@ -59,7 +69,7 @@ func TestStreamAndPollAndTTL(t *testing.T) {
 			Priority: intPtr(20),
 			TTL:      "5s",
 		},
-	})
+	}, ContextInfo{Theme: "dark", Scheme: "dark"})
 
 	deadline := time.Now().Add(3 * time.Second)
 	var merged map[string]any
@@ -80,6 +90,21 @@ func TestStreamAndPollAndTTL(t *testing.T) {
 	// Higher priority p1 overrides val from s1.
 	if merged["val"] != float64(99) {
 		t.Fatalf("expected priority-20 val=99, got %v", merged["val"])
+	}
+
+	// Verify live stdin NDJSON context update reaches stream child without restart.
+	mgr.UpdateContext(ContextInfo{Theme: "light", Scheme: "light"})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		merged = map[string]any{}
+		mgr.MergeInto(time.Now(), merged)
+		if merged["scheme"] == "light" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if merged["scheme"] != "light" {
+		t.Fatalf("expected live stdin context update scheme=light, got %v", merged)
 	}
 
 	// Verify TTL expiration drops stale data cleanly.

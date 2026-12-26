@@ -16,6 +16,20 @@ import (
 	"github.com/thezzisu/msu2driver/internal/config"
 )
 
+// ContextInfo carries generic runtime presentation metadata delivered to sources
+// via env vars on start and via stdin NDJSON {"type":"context",...} on live changes.
+type ContextInfo struct {
+	Theme     string `json:"theme,omitempty"`
+	Scheme    string `json:"scheme,omitempty"` // dark | light
+	View      string `json:"view,omitempty"`
+	Character string `json:"character,omitempty"`
+}
+
+type contextMessage struct {
+	Type string `json:"type"`
+	ContextInfo
+}
+
 type entry struct {
 	name     string
 	priority int
@@ -28,6 +42,8 @@ type entry struct {
 type Manager struct {
 	mu      sync.RWMutex
 	entries map[string]entry
+	ctxInfo ContextInfo
+	pipes   map[string]io.WriteCloser
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 	onLog   func(format string, args ...any)
@@ -40,12 +56,22 @@ func New(onLog func(format string, args ...any)) *Manager {
 	}
 	return &Manager{
 		entries: map[string]entry{},
+		pipes:   map[string]io.WriteCloser{},
 		onLog:   onLog,
 	}
 }
 
 // Start launches all enabled sources in the background until Stop is called.
 func (m *Manager) Start(parent context.Context, cfgSources map[string]config.Source) {
+	m.StartWithContext(parent, cfgSources, ContextInfo{})
+}
+
+// StartWithContext launches all enabled sources with initial generic runtime context metadata.
+func (m *Manager) StartWithContext(parent context.Context, cfgSources map[string]config.Source, info ContextInfo) {
+	m.mu.Lock()
+	m.ctxInfo = info
+	m.mu.Unlock()
+
 	ctx, cancel := context.WithCancel(parent)
 	m.cancel = cancel
 	for name, s := range cfgSources {
@@ -74,6 +100,30 @@ func (m *Manager) Start(parent context.Context, cfgSources map[string]config.Sou
 				m.runPoll(ctx, src, ttl)
 			}
 		}()
+	}
+}
+
+// UpdateContext broadcasts a new context message to all running stream sources when it changes.
+func (m *Manager) UpdateContext(info ContextInfo) {
+	m.mu.Lock()
+	if m.ctxInfo == info {
+		m.mu.Unlock()
+		return
+	}
+	m.ctxInfo = info
+	targets := make([]io.WriteCloser, 0, len(m.pipes))
+	for _, w := range m.pipes {
+		targets = append(targets, w)
+	}
+	m.mu.Unlock()
+
+	line, err := json.Marshal(contextMessage{Type: "context", ContextInfo: info})
+	if err != nil {
+		return
+	}
+	line = append(line, '\n')
+	for _, w := range targets {
+		_, _ = w.Write(line)
 	}
 }
 
@@ -125,17 +175,39 @@ func (m *Manager) setData(name string, pri int, ttl time.Duration, data map[stri
 	m.mu.Unlock()
 }
 
-func buildCmd(src config.Source) *exec.Cmd {
+func (m *Manager) currentContext() ContextInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ctxInfo
+}
+
+func (m *Manager) buildEnv(src config.Source) []string {
+	info := m.currentContext()
+	env := os.Environ()
+	if info.Theme != "" {
+		env = append(env, "MSU2_THEME="+info.Theme)
+	}
+	if info.Scheme != "" {
+		env = append(env, "MSU2_COLOR_SCHEME="+info.Scheme)
+	}
+	if info.View != "" {
+		env = append(env, "MSU2_VIEW="+info.View)
+	}
+	if info.Character != "" {
+		env = append(env, "MSU2_CHARACTER="+info.Character)
+	}
+	for k, v := range src.Env {
+		env = append(env, fmt.Sprintf("%s=%s", k, v))
+	}
+	return env
+}
+
+func (m *Manager) buildCmd(src config.Source) *exec.Cmd {
 	cmd := exec.Command(src.Command[0], src.Command[1:]...)
 	if src.Cwd != "" {
 		cmd.Dir = src.Cwd
 	}
-	if len(src.Env) > 0 {
-		cmd.Env = os.Environ()
-		for k, v := range src.Env {
-			cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-		}
-	}
+	cmd.Env = m.buildEnv(src)
 	return cmd
 }
 
@@ -176,7 +248,7 @@ func (m *Manager) runStream(ctx context.Context, src config.Source, ttl time.Dur
 }
 
 func (m *Manager) runOneStream(ctx context.Context, src config.Source, ttl time.Duration) error {
-	cmd := buildCmd(src)
+	cmd := m.buildCmd(src)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -190,6 +262,15 @@ func (m *Manager) runOneStream(ctx context.Context, src config.Source, ttl time.
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+
+	m.mu.Lock()
+	m.pipes[src.Name] = stdin
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.pipes, src.Name)
+		m.mu.Unlock()
+	}()
 
 	done := make(chan error, 1)
 	go func() {
@@ -253,12 +334,7 @@ func (m *Manager) runPoll(ctx context.Context, src config.Source, ttl time.Durat
 		if src.Cwd != "" {
 			cmd.Dir = src.Cwd
 		}
-		if len(src.Env) > 0 {
-			cmd.Env = os.Environ()
-			for k, v := range src.Env {
-				cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-			}
-		}
+		cmd.Env = m.buildEnv(src)
 		out, err := cmd.Output()
 		if err != nil {
 			if ctx.Err() == nil {

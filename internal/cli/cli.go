@@ -220,27 +220,32 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 				}
 
 				if slotsDir != "" {
-					if slot, _ := state.Active(slotsDir); slot != nil {
-						if slot.ImagePath != "" {
-							im, err := layout.LoadImageFile(slot.ImagePath)
+					if activeSlots, _ := state.List(slotsDir, false); len(activeSlots) > 0 {
+						// Merge Data from lowest priority to highest so independent sources coexist cleanly.
+						for i := len(activeSlots) - 1; i >= 0; i-- {
+							s := activeSlots[i]
+							for k, v := range s.Data {
+								metrics[k] = v
+							}
+						}
+						top := activeSlots[0]
+						if top.ImagePath != "" {
+							im, err := layout.LoadImageFile(top.ImagePath)
 							if err == nil {
 								deg := opts.rotate
-								if slot.Rotate != nil {
-									deg = *slot.Rotate
+								if top.Rotate != nil {
+									deg = *top.Rotate
 								}
 								rot := msn.RotateImage(im, deg)
 								fit := layout.FitCover(rot, msn.PanelWidth, msn.PanelHeight)
-								return sendImg(fit, "slot:"+slot.Name+":image")
+								return sendImg(fit, "slot:"+top.Name+":image")
 							}
 						}
-						if slot.Template != "" {
-							activeTmpl = slot.Template
+						if top.Template != "" {
+							activeTmpl = top.Template
 						}
-						if slot.Rotate != nil && !opts.rotateSet {
-							rotOverride = slot.Rotate
-						}
-						for k, v := range slot.Data {
-							metrics[k] = v
+						if top.Rotate != nil && !opts.rotateSet {
+							rotOverride = top.Rotate
 						}
 					}
 				}

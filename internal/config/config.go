@@ -98,7 +98,7 @@ func Load() (Config, error) {
 		BaudRate: 115200,
 		Template: "sys-bars",
 		Rotate:   0,
-		Interval: "1s",
+		Interval: "40ms",
 	}
 	p, err := ConfigPath()
 	if err != nil {
@@ -121,7 +121,7 @@ func Load() (Config, error) {
 		cfg.Template = "sys-bars"
 	}
 	if cfg.Interval == "" {
-		cfg.Interval = "1s"
+		cfg.Interval = "40ms"
 	}
 	return cfg, nil
 }
@@ -149,8 +149,8 @@ func Save(cfg Config) error {
 // ParseInterval parses cfg.Interval with a safe floor.
 func (c Config) ParseInterval() time.Duration {
 	d, err := time.ParseDuration(c.Interval)
-	if err != nil || d < 50*time.Millisecond {
-		return time.Second
+	if err != nil || d < 20*time.Millisecond {
+		return 40 * time.Millisecond
 	}
 	return d
 }

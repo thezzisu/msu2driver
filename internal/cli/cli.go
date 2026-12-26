@@ -526,6 +526,7 @@ func newRunCmd(opts *rootOpts, cfg config.Config, cfgErr error) *cobra.Command {
 			for {
 				select {
 				case <-sigCh:
+					cancel()
 					return nil
 				case <-ticker.C:
 					now := time.Now()

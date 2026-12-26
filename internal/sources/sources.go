@@ -150,6 +150,12 @@ func (m *Manager) runStream(ctx context.Context, src config.Source, ttl time.Dur
 		if time.Since(started) > 15*time.Second {
 			backoff = time.Second
 		}
+		// Give parent context a short grace window so console Ctrl+C doesn't log a spurious restart.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
 		if err != nil {
 			m.onLog("source %s stream error: %v; restarting in %s", src.Name, err, backoff)
 		} else {

@@ -326,22 +326,25 @@ func newPushCmd(opts *rootOpts) *cobra.Command {
 					ImagePath: absImg,
 					Rotate:    opts.rotatePtr(),
 					Data:      data,
+					UpdatedAt: time.Now().UTC(),
 					ExpiresAt: exp,
 				}
 				if err := state.Put(slotsDir, slot); err != nil {
 					return err
 				}
 				lockPath, _ := config.LockPath()
+				pushed := false
 				if lock, err := state.TryAcquireLock(lockPath); err == nil && lock != nil {
 					defer lock.Release()
-					if err := pushImmediate(opts, imagePath, tmplName, data); err != nil {
+					if err := pushImmediate(opts, imagePath, tmplName, data, true); err != nil {
 						return err
 					}
+					pushed = true
 				}
 				if opts.jsonOut {
-					return emitJSON(slot)
+					return emitJSON(map[string]any{"slot": slot, "pushed": pushed})
 				}
-				fmt.Printf("updated slot %q\n", slotName)
+				fmt.Printf("updated slot %q (pushed=%v)\n", slotName, pushed)
 				return nil
 			}
 
@@ -362,7 +365,7 @@ func newPushCmd(opts *rootOpts) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return pushImmediate(opts, imagePath, tmplName, data)
+			return pushImmediate(opts, imagePath, tmplName, data, false)
 		},
 	}
 	cmd.Flags().StringVar(&imagePath, "image", "", "PNG/JPG/GIF image path")
@@ -377,7 +380,7 @@ func newPushCmd(opts *rootOpts) *cobra.Command {
 	return cmd
 }
 
-func pushImmediate(opts *rootOpts, imagePath, tmplName string, data map[string]any) error {
+func pushImmediate(opts *rootOpts, imagePath, tmplName string, data map[string]any, quiet bool) error {
 	var img image.Image
 	if imagePath != "" {
 		im, err := layout.LoadImageFile(imagePath)
@@ -411,6 +414,9 @@ func pushImmediate(opts *rootOpts, imagePath, tmplName string, data map[string]a
 	n, dt, err := dev.WriteImage(img, opts.compress)
 	if err != nil {
 		return err
+	}
+	if quiet {
+		return nil
 	}
 	if opts.jsonOut {
 		return emitJSON(map[string]any{"port": dev.Port(), "bytes": n, "duration_ms": dt.Milliseconds()})

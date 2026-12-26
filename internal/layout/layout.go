@@ -449,9 +449,16 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 		var alpha float64
 		switch al.Mode {
 		case "blink":
-			if phase < 0.42 {
+			// Fast-ramp trapezoid pulse: stays urgent & sharp while softening single-frame
+			// rolling-scan tearing on single-buffered SPI LCDs.
+			switch {
+			case phase < 0.12:
+				alpha = (phase / 0.12) * 0.94
+			case phase < 0.38:
 				alpha = 0.94
-			} else {
+			case phase < 0.52:
+				alpha = ((0.52 - phase) / 0.14) * 0.94
+			default:
 				alpha = 0.0
 			}
 		case "breathe":

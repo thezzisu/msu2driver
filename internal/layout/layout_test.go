@@ -106,9 +106,9 @@ root:
 	if _, err := tmpl.Render(map[string]any{"NowMs": int64(0)}, nil, nil, false); err != nil {
 		t.Fatalf("Render empty error: %v", err)
 	}
-	// Extreme 99 / 99 / 99 + blink ON
+	// Extreme 99 / 99 / 99 + blink hold peak (phase = 120/600 = 0.20)
 	img, err := tmpl.Render(map[string]any{
-		"NowMs": int64(50),
+		"NowMs": int64(120),
 		"Indicators": []IndicatorItem{
 			{Color: "#f38ba8", Count: 99},
 			{Color: "#a6e3a1", Count: 99},
@@ -119,9 +119,20 @@ root:
 	if err != nil {
 		t.Fatalf("Render extreme error: %v", err)
 	}
-	// Edge pixel should be red-tinted when blink is ON.
+	// Edge pixel should be red-tinted when blink is at hold peak.
 	px := img.RGBAAt(0, 0)
 	if px.R < 200 || px.G > 160 {
 		t.Fatalf("expected blink edge pixel near #f38ba8, got %+v", px)
+	}
+	// Mid-ramp frame should be softer than peak (anti-tearing trapezoid).
+	rampImg, err := tmpl.Render(map[string]any{
+		"NowMs": int64(36),
+		"Alert": AlertSpec{Mode: "blink", Color: "#f38ba8", PeriodMs: 600, Thickness: 2},
+	}, nil, nil, false)
+	if err != nil {
+		t.Fatalf("Render ramp error: %v", err)
+	}
+	if rpx := rampImg.RGBAAt(0, 0); rpx.R >= px.R || rpx.R <= 20 {
+		t.Fatalf("expected ramp edge between bg and peak, got %+v (peak %+v)", rpx, px)
 	}
 }

@@ -95,9 +95,23 @@ func (c *Client) readMin(wait time.Duration, minBytes int) ([]byte, error) {
 	return out, nil
 }
 
+func (c *Client) writeAll(p []byte) error {
+	for len(p) > 0 {
+		n, err := c.port.Write(p)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return fmt.Errorf("short serial write: 0 bytes written (%d remaining)", len(p))
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
 func (c *Client) cmdAck(pkt []byte, wait time.Duration, minBytes int) ([]byte, error) {
 	_ = c.port.ResetInputBuffer()
-	if _, err := c.port.Write(pkt); err != nil {
+	if err := c.writeAll(pkt); err != nil {
 		return nil, err
 	}
 	return c.readMin(wait, minBytes)
@@ -148,7 +162,7 @@ func (c *Client) Handshake(timeout time.Duration) (int, error) {
 func (c *Client) sendMSNCNAndWait(timeout time.Duration) error {
 	want := []byte{0, 'M', 'S', 'N', 'C', 'N'}
 	_ = c.port.ResetInputBuffer()
-	if _, err := c.port.Write(want); err != nil {
+	if err := c.writeAll(want); err != nil {
 		return fmt.Errorf("send MSNCN: %w", err)
 	}
 	deadline := time.Now().Add(timeout)
@@ -343,7 +357,7 @@ func (c *Client) SetWindow(x, y, w, h uint16) error {
 	pkt = appendSetWindowCmds(pkt, x, y, w, h)
 	pkt = append(pkt, 2, 3, 7, 0, 0, 0)
 	_ = c.port.ResetInputBuffer()
-	if _, err := c.port.Write(pkt); err != nil {
+	if err := c.writeAll(pkt); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(time.Second)
@@ -382,7 +396,7 @@ func (c *Client) WriteImage(img image.Image, compress bool) (int, time.Duration,
 	if err := c.SetWindow(0, 0, PanelWidth, PanelHeight); err != nil {
 		return 0, 0, err
 	}
-	if _, err := c.port.Write(payload); err != nil {
+	if err := c.writeAll(payload); err != nil {
 		return 0, 0, err
 	}
 	_ = c.port.Drain()

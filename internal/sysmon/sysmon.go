@@ -27,10 +27,17 @@ type Collector struct {
 	lastSent   uint64
 	lastRecv   uint64
 
+	lastCPUCheck time.Time
+	rawCPU       float64
+	smoothCPU    float64
+	cpuPrimed    bool
+
+	smoothMEM float64
+	memPrimed bool
+
 	lastGPUCheck time.Time
 	gpuPct       float64
 	gpuOK        bool
-	gpuDisable   bool
 }
 
 // New creates a Collector keeping up to maxHist samples for sparklines.
@@ -47,15 +54,34 @@ func New(maxHist int) *Collector {
 }
 
 // Snapshot returns a template-friendly map of current host metrics.
+// CPU is sampled at >=1s windows and smoothed with an EMA so bars glide calmly
+// even when rendering high-FPS pet animations.
 func (c *Collector) Snapshot() map[string]any {
 	now := time.Now()
-	cpuPct := 0.0
-	if vals, err := cpu.Percent(0, false); err == nil && len(vals) > 0 {
-		cpuPct = vals[0]
+	if !c.cpuPrimed || now.Sub(c.lastCPUCheck) >= time.Second {
+		c.lastCPUCheck = now
+		if vals, err := cpu.Percent(0, false); err == nil && len(vals) > 0 {
+			c.rawCPU = clampPct(vals[0])
+			if !c.cpuPrimed {
+				c.smoothCPU = c.rawCPU
+				c.cpuPrimed = true
+			} else {
+				const alpha = 0.25
+				c.smoothCPU = c.smoothCPU*(1-alpha) + c.rawCPU*alpha
+			}
+		}
 	}
-	memPct, memUsedGB, memTotalGB := 0.0, 0.0, 0.0
+	cpuPct := c.smoothCPU
+	memPct, memUsedGB, memTotalGB := c.smoothMEM, 0.0, 0.0
 	if vm, err := mem.VirtualMemory(); err == nil && vm != nil {
-		memPct = vm.UsedPercent
+		rawMem := clampPct(vm.UsedPercent)
+		if !c.memPrimed {
+			c.smoothMEM = rawMem
+			c.memPrimed = true
+		} else {
+			c.smoothMEM = c.smoothMEM*0.8 + rawMem*0.2
+		}
+		memPct = c.smoothMEM
 		memUsedGB = float64(vm.Used) / (1024 * 1024 * 1024)
 		memTotalGB = float64(vm.Total) / (1024 * 1024 * 1024)
 	}

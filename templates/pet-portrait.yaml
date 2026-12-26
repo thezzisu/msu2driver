@@ -1,78 +1,81 @@
 name: pet-portrait
-description: Portrait 80x160 character image with flush 3-row CPU/GPU/MEM bars (no header, no border)
+description: Full-height 80x160 character portrait with translucent flush 3-row CPU/GPU/MEM bars
 width: 80
 height: 160
 rotate: 90
 background: "#0b1626"
 root:
-  type: column
+  type: stack
   children:
     - type: image
-      flex: 1
       src: "{{.PetImage}}"
     - type: column
-      height: 36
-      background: "#0b1626"
-      padding: [1, 1, 0, 1]
-      gap: 1
       children:
-        - type: row
-          height: 11
-          gap: 2
+        - type: spacer
+          flex: 1
+        - type: column
+          height: 36
+          background: "#09111eb8"
+          padding: [2, 1, 1, 2]
+          gap: 1
           children:
-            - type: text
-              text: "CPU"
-              width: 19
-              color: "#5eead4"
-            - type: bar
-              flex: 1
-              height: 8
-              value: "{{.CPU}}"
-              color: "#38bdf8"
-              track_color: "#112036"
-              border: "#28466b"
-              rules:
-                - gte: 75
-                  color: "#ffaf41"
-                - gte: 90
-                  color: "#ff645a"
-        - type: row
-          height: 11
-          gap: 2
-          children:
-            - type: text
-              text: "GPU"
-              width: 19
-              color: "#f472b6"
-            - type: bar
-              flex: 1
-              height: 8
-              value: "{{.GPU}}"
-              color: "#f472b6"
-              track_color: "#112036"
-              border: "#4d2f52"
-              rules:
-                - gte: 80
-                  color: "#ffaf41"
-                - gte: 95
-                  color: "#ff645a"
-        - type: row
-          height: 11
-          gap: 2
-          children:
-            - type: text
-              text: "MEM"
-              width: 19
-              color: "#93c5fd"
-            - type: bar
-              flex: 1
-              height: 8
-              value: "{{.MEM}}"
-              color: "#60a5fa"
-              track_color: "#112036"
-              border: "#2b4670"
-              rules:
-                - gte: 85
-                  color: "#ffaf41"
-                - gte: 95
-                  color: "#ff645a"
+            - type: row
+              height: 10
+              gap: 2
+              children:
+                - type: text
+                  text: "CPU"
+                  width: 18
+                  color: "#5eead4"
+                - type: bar
+                  flex: 1
+                  height: 7
+                  value: "{{.CPU}}"
+                  color: "#38bdf8"
+                  track_color: "#0b162690"
+                  border: "#38bdf888"
+                  rules:
+                    - gte: 75
+                      color: "#ffaf41"
+                    - gte: 90
+                      color: "#ff645a"
+            - type: row
+              height: 10
+              gap: 2
+              children:
+                - type: text
+                  text: "GPU"
+                  width: 18
+                  color: "#f472b6"
+                - type: bar
+                  flex: 1
+                  height: 7
+                  value: "{{.GPU}}"
+                  color: "#f472b6"
+                  track_color: "#0b162690"
+                  border: "#f472b688"
+                  rules:
+                    - gte: 80
+                      color: "#ffaf41"
+                    - gte: 95
+                      color: "#ff645a"
+            - type: row
+              height: 10
+              gap: 2
+              children:
+                - type: text
+                  text: "MEM"
+                  width: 18
+                  color: "#93c5fd"
+                - type: bar
+                  flex: 1
+                  height: 7
+                  value: "{{.MEM}}"
+                  color: "#60a5fa"
+                  track_color: "#0b162690"
+                  border: "#60a5fa88"
+                  rules:
+                    - gte: 85
+                      color: "#ffaf41"
+                    - gte: 95
+                      color: "#ff645a"

@@ -647,7 +647,8 @@ func fillRect(dst *image.RGBA, r image.Rectangle, c color.RGBA) {
 	if c.A == 255 {
 		draw.Draw(dst, r, &image.Uniform{c}, image.Point{}, draw.Src)
 	} else {
-		draw.Draw(dst, r, &image.Uniform{c}, image.Point{}, draw.Over)
+		// ParseColor produces straight-alpha bytes; wrap as NRGBA so draw.Over never overflows.
+		draw.Draw(dst, r, &image.Uniform{color.NRGBA{R: c.R, G: c.G, B: c.B, A: c.A}}, image.Point{}, draw.Over)
 	}
 }
 

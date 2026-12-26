@@ -1,8 +1,12 @@
 package sysmon
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +26,11 @@ type Collector struct {
 	lastNet    time.Time
 	lastSent   uint64
 	lastRecv   uint64
+
+	lastGPUCheck time.Time
+	gpuPct       float64
+	gpuOK        bool
+	gpuDisable   bool
 }
 
 // New creates a Collector keeping up to maxHist samples for sparklines.
@@ -33,7 +42,6 @@ func New(maxHist int) *Collector {
 	if idx := strings.IndexByte(h, '.'); idx > 0 {
 		h = h[:idx]
 	}
-	// Prime CPU percent delta.
 	_, _ = cpu.Percent(0, false)
 	return &Collector{host: h, maxHist: maxHist}
 }
@@ -51,13 +59,28 @@ func (c *Collector) Snapshot() map[string]any {
 		memUsedGB = float64(vm.Used) / (1024 * 1024 * 1024)
 		memTotalGB = float64(vm.Total) / (1024 * 1024 * 1024)
 	}
-	diskPct, diskPath := 0.0, "/"
-	if du, err := disk.Usage(diskPath); err == nil && du != nil {
+	diskPct := 0.0
+	if du, err := disk.Usage("/"); err == nil && du != nil {
 		diskPct = du.UsedPercent
 	}
 	load1, load5 := 0.0, 0.0
 	if av, err := load.Avg(); err == nil && av != nil {
 		load1, load5 = av.Load1, av.Load5
+	}
+
+	if now.Sub(c.lastGPUCheck) >= 2*time.Second {
+		c.lastGPUCheck = now
+		if pct, ok := readGPUUsage(); ok {
+			c.gpuPct = pct
+			c.gpuOK = true
+		} else {
+			c.gpuPct = 0
+			c.gpuOK = false
+		}
+	}
+	gpuText := "N/A"
+	if c.gpuOK {
+		gpuText = fmt.Sprintf("%.0f%%", c.gpuPct)
 	}
 
 	netUpKB, netDownKB := 0.0, 0.0
@@ -88,7 +111,11 @@ func (c *Collector) Snapshot() map[string]any {
 		"TimeHM":     now.Format("15:04"),
 		"Date":       now.Format("01-02"),
 		"CPU":        cpuPct,
+		"GPU":        c.gpuPct,
+		"GPUOK":      c.gpuOK,
+		"GPUText":    gpuText,
 		"RAM":        memPct,
+		"MEM":        memPct,
 		"RAMUsedGB":  memUsedGB,
 		"RAMTotalGB": memTotalGB,
 		"Disk":       diskPct,
@@ -104,6 +131,46 @@ func (c *Collector) Snapshot() map[string]any {
 		"Badge":      "OK",
 		"Status":     "running",
 	}
+}
+
+func readGPUUsage() (float64, bool) {
+	// 1. Linux AMD/DRM sysfs (zero subprocess overhead).
+	if matches, err := filepath.Glob("/sys/class/drm/card*/device/gpu_busy_percent"); err == nil {
+		for _, m := range matches {
+			if b, err := os.ReadFile(m); err == nil {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64); err == nil {
+					return clampPct(v), true
+				}
+			}
+		}
+	}
+	// 2. nvidia-smi (works on Linux & Windows when NVIDIA driver is healthy).
+	bin, err := exec.LookPath("nvidia-smi")
+	if err != nil {
+		return 0, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits").Output()
+	if err != nil {
+		return 0, false
+	}
+	line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+	v, err := strconv.ParseFloat(line, 64)
+	if err != nil {
+		return 0, false
+	}
+	return clampPct(v), true
+}
+
+func clampPct(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
 }
 
 func appendCap(s []float64, v float64, max int) []float64 {

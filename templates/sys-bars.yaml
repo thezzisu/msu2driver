@@ -1,111 +1,87 @@
 name: sys-bars
-description: Landscape 160x80 host status dashboard with CPU/RAM/Disk bars
+description: Minimal CPU/GPU/MEM bar monitor (landscape 160x80)
 width: 160
 height: 80
 rotate: 0
 background: "#0a0e16"
 root:
   type: column
+  padding: [10, 6]
+  gap: 8
+  justify: center
   children:
     - type: row
-      height: 15
-      padding: [0, 4]
-      background: "#162236"
-      justify: between
+      height: 14
+      gap: 5
       children:
         - type: text
-          text: "{{.Host}} ●"
-          color: "#82dcff"
+          text: "CPU"
+          width: 22
+          color: "#94a3b8"
+        - type: bar
+          flex: 1
+          height: 10
+          value: "{{.CPU}}"
+          color: "#50dc8c"
+          rules:
+            - gte: 75
+              color: "#ffaf41"
+            - gte: 90
+              color: "#ff645a"
         - type: text
-          text: "{{.Time}}"
-          color: "#f0f5ff"
+          text: '{{printf "%3.0f%%" .CPU}}'
+          width: 28
           align: end
-    - type: column
-      flex: 1
-      padding: [4, 4]
-      gap: 4
-      children:
-        - type: row
-          height: 12
-          gap: 4
-          children:
-            - type: text
-              text: "CPU"
-              width: 22
-              color: "#b4c3d7"
-            - type: bar
-              flex: 1
-              height: 8
-              value: "{{.CPU}}"
-              color: "#50dc8c"
-              rules:
-                - gte: 75
-                  color: "#ffaf41"
-                - gte: 90
-                  color: "#ff645a"
-            - type: text
-              text: '{{printf "%3.0f%%" .CPU}}'
-              width: 28
-              align: end
-              color: "#50dc8c"
-              value: "{{.CPU}}"
-              rules:
-                - gte: 75
-                  color: "#ffaf41"
-                - gte: 90
-                  color: "#ff645a"
-        - type: row
-          height: 12
-          gap: 4
-          children:
-            - type: text
-              text: "RAM"
-              width: 22
-              color: "#b4c3d7"
-            - type: bar
-              flex: 1
-              height: 8
-              value: "{{.RAM}}"
-              color: "#55afff"
-              rules:
-                - gte: 85
-                  color: "#ffaf41"
-            - type: text
-              text: '{{printf "%3.0f%%" .RAM}}'
-              width: 28
-              align: end
-              color: "#55afff"
-        - type: row
-          height: 12
-          gap: 4
-          children:
-            - type: text
-              text: "DSK"
-              width: 22
-              color: "#b4c3d7"
-            - type: bar
-              flex: 1
-              height: 8
-              value: "{{.Disk}}"
-              color: "#b48cff"
-              rules:
-                - gte: 90
-                  color: "#ff645a"
-            - type: text
-              text: '{{printf "%3.0f%%" .Disk}}'
-              width: 28
-              align: end
-              color: "#b48cff"
+          color: "#50dc8c"
+          value: "{{.CPU}}"
+          rules:
+            - gte: 75
+              color: "#ffaf41"
+            - gte: 90
+              color: "#ff645a"
     - type: row
-      height: 13
-      padding: [0, 4]
-      border: "#1e2e44"
-      justify: between
+      height: 14
+      gap: 5
       children:
         - type: text
-          text: 'L{{printf "%.2f" .Load1}}'
-          color: "#7896b4"
+          text: "GPU"
+          width: 22
+          color: "#94a3b8"
+        - type: bar
+          flex: 1
+          height: 10
+          value: "{{.GPU}}"
+          color: "#f472b6"
+          rules:
+            - gte: 80
+              color: "#ffaf41"
+            - gte: 95
+              color: "#ff645a"
         - type: text
-          text: "↓{{.NetDown}} ↑{{.NetUp}}"
-          color: "#7896b4"
+          text: "{{.GPUText}}"
+          width: 28
           align: end
+          color: "#f472b6"
+    - type: row
+      height: 14
+      gap: 5
+      children:
+        - type: text
+          text: "MEM"
+          width: 22
+          color: "#94a3b8"
+        - type: bar
+          flex: 1
+          height: 10
+          value: "{{.MEM}}"
+          color: "#55afff"
+          rules:
+            - gte: 85
+              color: "#ffaf41"
+            - gte: 95
+              color: "#ff645a"
+        - type: text
+          text: '{{printf "%3.0f%%" .MEM}}'
+          width: 28
+          align: end
+          color: "#55afff"

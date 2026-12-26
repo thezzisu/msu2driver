@@ -1,46 +1,20 @@
 name: sys-portrait
-description: Portrait 80x160 vertical status monitor (rotate 90 deg onto physical panel)
+description: Minimal portrait 80x160 CPU/GPU/MEM bar monitor (rotated 90 deg clockwise)
 width: 80
 height: 160
 rotate: 90
 background: "#0a0e16"
 root:
   type: column
-  padding: [3, 3]
-  gap: 3
+  padding: [16, 6]
+  gap: 14
+  justify: center
   children:
-    - type: row
-      height: 14
-      background: "#162236"
-      padding: [0, 3]
-      justify: between
-      children:
-        - type: text
-          text: "{{.Host}}"
-          color: "#82dcff"
-        - type: text
-          text: "●"
-          color: "#50dc8c"
-          align: end
-    - type: text
-      height: 22
-      text: "{{.TimeHM}}"
-      color: "#f8fafc"
-      scale: 2
-      align: center
-    - type: text
-      height: 11
-      text: "{{.Date}} L{{printf \"%.1f\" .Load1}}"
-      color: "#7896b4"
-      align: center
     - type: column
-      background: "#111a28"
-      border: "#25364f"
-      padding: [3, 4]
-      gap: 3
+      gap: 4
       children:
         - type: row
-          height: 11
+          height: 12
           justify: between
           children:
             - type: text
@@ -48,53 +22,60 @@ root:
               color: "#50dc8c"
             - type: text
               text: '{{printf "%.0f%%" .CPU}}'
-              color: "#e2e8f0"
+              color: "#f1f5f9"
               align: end
         - type: bar
-          height: 6
+          height: 12
           value: "{{.CPU}}"
           color: "#50dc8c"
+          rules:
+            - gte: 75
+              color: "#ffaf41"
+            - gte: 90
+              color: "#ff645a"
+    - type: column
+      gap: 4
+      children:
         - type: row
-          height: 11
+          height: 12
           justify: between
           children:
             - type: text
-              text: "RAM"
+              text: "GPU"
+              color: "#f472b6"
+            - type: text
+              text: "{{.GPUText}}"
+              color: "#f1f5f9"
+              align: end
+        - type: bar
+          height: 12
+          value: "{{.GPU}}"
+          color: "#f472b6"
+          rules:
+            - gte: 80
+              color: "#ffaf41"
+            - gte: 95
+              color: "#ff645a"
+    - type: column
+      gap: 4
+      children:
+        - type: row
+          height: 12
+          justify: between
+          children:
+            - type: text
+              text: "MEM"
               color: "#55afff"
             - type: text
-              text: '{{printf "%.0f%%" .RAM}}'
-              color: "#e2e8f0"
+              text: '{{printf "%.0f%%" .MEM}}'
+              color: "#f1f5f9"
               align: end
         - type: bar
-          height: 6
-          value: "{{.RAM}}"
+          height: 12
+          value: "{{.MEM}}"
           color: "#55afff"
-        - type: row
-          height: 11
-          justify: between
-          children:
-            - type: text
-              text: "DSK"
-              color: "#b48cff"
-            - type: text
-              text: '{{printf "%.0f%%" .Disk}}'
-              color: "#e2e8f0"
-              align: end
-        - type: bar
-          height: 6
-          value: "{{.Disk}}"
-          color: "#b48cff"
-    - type: sparkline
-      flex: 1
-      background: "#111a28"
-      border: "#25364f"
-      padding: [2, 2]
-      series: CPUHistory
-      color: "#38bdf8"
-      min: 0
-      max: 100
-    - type: text
-      height: 11
-      text: "↓{{.NetDown}} ↑{{.NetUp}}"
-      color: "#94a3b8"
-      align: center
+          rules:
+            - gte: 85
+              color: "#ffaf41"
+            - gte: 95
+              color: "#ff645a"

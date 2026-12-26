@@ -36,6 +36,8 @@ type Collector struct {
 	memPrimed bool
 
 	lastGPUCheck time.Time
+	gpuNextRetry time.Time
+	gpuDisabled  bool
 	gpuPct       float64
 	gpuOK        bool
 }
@@ -94,14 +96,20 @@ func (c *Collector) Snapshot() map[string]any {
 		load1, load5 = av.Load1, av.Load5
 	}
 
-	if now.Sub(c.lastGPUCheck) >= 2*time.Second {
+	if !c.gpuDisabled && now.Sub(c.lastGPUCheck) >= 2*time.Second && !now.Before(c.gpuNextRetry) {
 		c.lastGPUCheck = now
-		if pct, ok := readGPUUsage(); ok {
+		if pct, ok, permanent := readGPUUsage(); ok {
 			c.gpuPct = pct
 			c.gpuOK = true
 		} else {
 			c.gpuPct = 0
 			c.gpuOK = false
+			if permanent {
+				c.gpuDisabled = true
+			} else {
+				// Avoid spamming subprocesses/kernel logs when GPU probe fails.
+				c.gpuNextRetry = now.Add(60 * time.Second)
+			}
 		}
 	}
 	gpuText := "N/A"
@@ -159,13 +167,13 @@ func (c *Collector) Snapshot() map[string]any {
 	}
 }
 
-func readGPUUsage() (float64, bool) {
+func readGPUUsage() (float64, bool, bool) {
 	// 1. Linux AMD/DRM sysfs (zero subprocess overhead).
 	if matches, err := filepath.Glob("/sys/class/drm/card*/device/gpu_busy_percent"); err == nil {
 		for _, m := range matches {
 			if b, err := os.ReadFile(m); err == nil {
 				if v, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64); err == nil {
-					return clampPct(v), true
+					return clampPct(v), true, false
 				}
 			}
 		}
@@ -173,20 +181,25 @@ func readGPUUsage() (float64, bool) {
 	// 2. nvidia-smi (works on Linux & Windows when NVIDIA driver is healthy).
 	bin, err := exec.LookPath("nvidia-smi")
 	if err != nil {
-		return 0, false
+		return 0, false, true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits").Output()
+	out, err := exec.CommandContext(ctx, bin, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits").CombinedOutput()
 	if err != nil {
-		return 0, false
+		msg := strings.ToLower(string(out))
+		// Stop calling nvidia-smi if driver/library mismatch persists until process restart.
+		if strings.Contains(msg, "mismatch") || strings.Contains(msg, "failed to initialize nvml") {
+			return 0, false, true
+		}
+		return 0, false, false
 	}
 	line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
 	v, err := strconv.ParseFloat(line, 64)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
-	return clampPct(v), true
+	return clampPct(v), true, false
 }
 
 func clampPct(v float64) float64 {

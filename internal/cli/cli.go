@@ -284,6 +284,7 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 				return err
 			}
 
+			backoff := 1500 * time.Millisecond
 			for {
 				select {
 				case <-sigCh:
@@ -292,20 +293,24 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 					if dev == nil {
 						nd, err := openDevice(opts)
 						if err != nil {
-							fmt.Fprintf(os.Stderr, "reconnect failed: %v\n", err)
-							time.Sleep(500 * time.Millisecond)
+							fmt.Fprintf(os.Stderr, "reconnect failed (%v); retrying in %s\n", err, backoff)
+							time.Sleep(backoff)
+							if backoff < 5*time.Second {
+								backoff += time.Second
+							}
 							continue
 						}
 						dev = nd
 						lastFrame = nil
+						backoff = 1500 * time.Millisecond
 						fmt.Fprintf(os.Stderr, "reconnected on %s\n", dev.Port())
 					}
 					if _, _, _, err := renderOnce(false); err != nil {
-						fmt.Fprintf(os.Stderr, "frame error (%v); reconnecting...\n", err)
+						fmt.Fprintf(os.Stderr, "frame error (%v); closing and cooling down %s...\n", err, backoff)
 						_ = dev.Close()
 						dev = nil
 						lastFrame = nil
-						time.Sleep(300 * time.Millisecond)
+						time.Sleep(backoff)
 					}
 				}
 			}

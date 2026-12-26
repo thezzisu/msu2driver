@@ -342,14 +342,29 @@ func (c *Client) SetWindow(x, y, w, h uint16) error {
 	pkt := make([]byte, 0, 18)
 	pkt = appendSetWindowCmds(pkt, x, y, w, h)
 	pkt = append(pkt, 2, 3, 7, 0, 0, 0)
-	resp, err := c.cmdAck(pkt, time.Second, 2)
-	if err != nil {
+	_ = c.port.ResetInputBuffer()
+	if _, err := c.port.Write(pkt); err != nil {
 		return err
 	}
-	if len(resp) < 2 || resp[0] != 2 || resp[1] != 3 {
-		return fmt.Errorf("SetWindow(%d,%d,%d,%d) failed: %x", x, y, w, h, resp)
+	deadline := time.Now().Add(time.Second)
+	var acc []byte
+	tmp := make([]byte, 64)
+	for time.Now().Before(deadline) {
+		n, err := c.port.Read(tmp)
+		if n > 0 {
+			acc = append(acc, tmp[:n]...)
+			if bytes.Contains(acc, []byte{2, 3}) {
+				return nil
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			time.Sleep(2 * time.Millisecond)
+		}
 	}
-	return nil
+	return fmt.Errorf("SetWindow(%d,%d,%d,%d) failed: %x", x, y, w, h, acc)
 }
 
 func appendSetWindowCmds(dst []byte, x, y, w, h uint16) []byte {
@@ -370,6 +385,7 @@ func (c *Client) WriteImage(img image.Image, compress bool) (int, time.Duration,
 	if _, err := c.port.Write(payload); err != nil {
 		return 0, 0, err
 	}
+	_ = c.port.Drain()
 	return len(payload), time.Since(t0), nil
 }
 

@@ -1,0 +1,91 @@
+name: pet-landscape
+description: Landscape 160x80 split view with cropped pet portrait, auto-collapsing indicators, CPU/GPU/MEM bars (no %), and edge alerts
+width: 160
+height: 80
+rotate: 0
+background: "#0b1626"
+root:
+  type: stack
+  children:
+    - type: row
+      children:
+        - type: image
+          src: "{{.PetImage}}"
+          crop: [0, 0, 80, 98]
+          width: 65
+        - type: rect
+          width: 1
+          background: "#334155"
+        - type: column
+          flex: 1
+          background: "#09111e"
+          padding: [4, 4, 4, 5]
+          gap: 3
+          justify: center
+          children:
+            - type: indicators
+              data_key: Indicators
+              scale: 2
+            - type: row
+              height: 10
+              gap: 3
+              children:
+                - type: text
+                  text: "CPU"
+                  width: 18
+                  color: "#5eead4"
+                - type: bar
+                  flex: 1
+                  height: 7
+                  value: "{{.CPU}}"
+                  color: "#38bdf8"
+                  track_color: "#0b162690"
+                  border: "#38bdf888"
+                  rules:
+                    - gte: 75
+                      color: "#ffaf41"
+                    - gte: 90
+                      color: "#ff645a"
+            - type: row
+              height: 10
+              gap: 3
+              children:
+                - type: text
+                  text: "GPU"
+                  width: 18
+                  color: "#f472b6"
+                - type: bar
+                  flex: 1
+                  height: 7
+                  value: "{{.GPU}}"
+                  color: "#f472b6"
+                  track_color: "#0b162690"
+                  border: "#f472b688"
+                  rules:
+                    - gte: 80
+                      color: "#ffaf41"
+                    - gte: 95
+                      color: "#ff645a"
+            - type: row
+              height: 10
+              gap: 3
+              children:
+                - type: text
+                  text: "MEM"
+                  width: 18
+                  color: "#93c5fd"
+                - type: bar
+                  flex: 1
+                  height: 7
+                  value: "{{.MEM}}"
+                  color: "#60a5fa"
+                  track_color: "#0b162690"
+                  border: "#60a5fa88"
+                  rules:
+                    - gte: 85
+                      color: "#ffaf41"
+                    - gte: 95
+                      color: "#ff645a"
+    - type: edge_alert
+      data_key: Alert
+      thickness: 2

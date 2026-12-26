@@ -63,6 +63,7 @@ type Node struct {
 	Scale      int         `yaml:"scale,omitempty" json:"scale,omitempty"`
 	Rules      []ColorRule `yaml:"rules,omitempty" json:"rules,omitempty"`
 	Src        string      `yaml:"src,omitempty" json:"src,omitempty"`
+	Crop       []int       `yaml:"crop,omitempty" json:"crop,omitempty"` // [x, y, w, h] sub-rect before scaling
 	DataKey    string      `yaml:"data_key,omitempty" json:"data_key,omitempty"`
 	Thickness  int         `yaml:"thickness,omitempty" json:"thickness,omitempty"`
 	Rows       []string    `yaml:"rows,omitempty" json:"rows,omitempty"` // inline 1-bit pixel art ('#' or '1' = on)
@@ -118,6 +119,11 @@ func validateNode(n Node, path string) error {
 	case "column", "row", "stack", "text", "bar", "sparkline", "rect", "image", "bitmap", "spacer", "indicators", "edge_alert":
 	default:
 		return fmt.Errorf("%s: unknown node type %q", path, n.Type)
+	}
+	if len(n.Crop) != 0 {
+		if len(n.Crop) != 4 || n.Crop[2] <= 0 || n.Crop[3] <= 0 {
+			return fmt.Errorf("%s.crop: must be [x, y, w, h] with w>0 and h>0", path)
+		}
 	}
 	for _, field := range []struct {
 		name, val string
@@ -378,6 +384,9 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 		im, err := loadAnimatedFrameAt(p, nowMillis(data))
 		if err != nil {
 			return
+		}
+		if len(n.Crop) == 4 {
+			im = cropSubImage(im, n.Crop[0], n.Crop[1], n.Crop[2], n.Crop[3])
 		}
 		fitted := FitCover(im, inner.Dx(), inner.Dy())
 		draw.Draw(dst, inner, fitted, image.Point{}, draw.Over)
@@ -1068,6 +1077,17 @@ func drawCompactDigits(dst *image.RGBA, bf *font.BitmapFont, x, y int, s string,
 		}
 		cx += g.W * scale
 	}
+}
+
+func cropSubImage(src image.Image, x, y, w, h int) image.Image {
+	b := src.Bounds()
+	rect := image.Rect(b.Min.X+x, b.Min.Y+y, b.Min.X+x+w, b.Min.Y+y+h).Intersect(b)
+	if rect.Empty() {
+		return src
+	}
+	out := image.NewRGBA(image.Rect(0, 0, rect.Dx(), rect.Dy()))
+	draw.Draw(out, out.Bounds(), src, rect.Min, draw.Src)
+	return out
 }
 
 func loadCachedMedia(path string) (*cachedMedia, error) {

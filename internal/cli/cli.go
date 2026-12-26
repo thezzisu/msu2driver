@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -9,8 +10,10 @@ import (
 	"image/gif"
 	"image/png"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,10 +29,10 @@ import (
 	"github.com/thezzisu/msu2driver/internal/selfupdate"
 	"github.com/thezzisu/msu2driver/internal/serialdev"
 	"github.com/thezzisu/msu2driver/internal/skills"
+	"github.com/thezzisu/msu2driver/internal/sources"
 	"github.com/thezzisu/msu2driver/internal/state"
 	"github.com/thezzisu/msu2driver/internal/sysmon"
 	"github.com/thezzisu/msu2driver/internal/templates"
-	"github.com/thezzisu/msu2driver/internal/touch"
 )
 
 type rootOpts struct {
@@ -51,9 +54,12 @@ func Execute(version string) error {
 		compress:    true,
 		versionName: version,
 	}
-	cfg, _ := config.Load()
-	if cfg.BaudRate > 0 {
-		opts.baudRate = cfg.BaudRate
+	cfg, cfgErr := config.Load()
+	if cfgErr != nil {
+		cfg = config.Default()
+	}
+	if cfg.Device.BaudRate > 0 {
+		opts.baudRate = cfg.Device.BaudRate
 	}
 
 	root := &cobra.Command{
@@ -66,23 +72,25 @@ func Execute(version string) error {
 	root.PersistentFlags().StringVar(&opts.port, "port", "", "Serial device path (auto-detected if omitted)")
 	root.PersistentFlags().IntVar(&opts.baudRate, "baud", opts.baudRate, "Serial baud rate")
 	root.PersistentFlags().BoolVar(&opts.jsonOut, "json", os.Getenv("MSU2_JSON") == "1", "Emit structured JSON output")
-	root.PersistentFlags().IntVar(&opts.rotate, "rotate", cfg.Rotate, "Software rotation degrees (0, 90, 180, 270)")
+	root.PersistentFlags().IntVar(&opts.rotate, "rotate", cfg.Device.Rotate, "Software rotation degrees (0, 90, 180, 270)")
 	root.PersistentFlags().IntVar(&opts.hwDir, "hw-dir", 0, "Hardware LCD_State direction (0..7)")
 	root.PersistentFlags().BoolVar(&opts.compress, "compress", true, "Use MSN 4-byte page compression")
 	root.PersistentPreRun = func(cmd *cobra.Command, args []string) {
 		opts.rotateSet = cmd.Flags().Changed("rotate")
 		opts.hwDirSet = cmd.Flags().Changed("hw-dir")
-		if opts.port == "" && cfg.Port != "" {
-			opts.port = cfg.Port
+		if opts.port == "" && cfg.Device.Port != "" {
+			opts.port = cfg.Device.Port
 		}
-		if !opts.hwDirSet && cfg.HWDirection != nil {
-			opts.hwDir = *cfg.HWDirection
+		if !opts.hwDirSet && cfg.Device.HWDirection != nil {
+			opts.hwDir = *cfg.Device.HWDirection
 			opts.hwDirSet = true
 		}
 	}
 
 	root.AddCommand(
-		newRunCmd(opts, cfg),
+		newRunCmd(opts, cfg, cfgErr),
+		newStopCmd(opts),
+		newConfigCmd(opts),
 		newPushCmd(opts),
 		newRenderCmd(opts),
 		newStateCmd(opts),
@@ -154,32 +162,210 @@ func parseDataJSON(raw string, path string) (map[string]any, error) {
 	return out, nil
 }
 
-func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
+type pidInfo struct {
+	PID       int    `json:"pid"`
+	StartedAt string `json:"started_at"`
+}
+
+func pidFilePath() (string, error) {
+	dir, err := config.StateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "run.pid"), nil
+}
+
+func stopFilePath() (string, error) {
+	dir, err := config.StateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "run.stop"), nil
+}
+
+func readPIDFile() (pidInfo, bool) {
+	p, err := pidFilePath()
+	if err != nil {
+		return pidInfo{}, false
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return pidInfo{}, false
+	}
+	var info pidInfo
+	if err := json.Unmarshal(raw, &info); err != nil || info.PID <= 0 {
+		return pidInfo{}, false
+	}
+	return info, true
+}
+
+func writePIDFile() error {
+	p, err := pidFilePath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(pidInfo{PID: os.Getpid(), StartedAt: time.Now().UTC().Format(time.RFC3339Nano)})
+	return os.WriteFile(p, raw, 0o644)
+}
+
+func clearRunMarkers() {
+	if p, err := pidFilePath(); err == nil {
+		_ = os.Remove(p)
+	}
+	if s, err := stopFilePath(); err == nil {
+		_ = os.Remove(s)
+	}
+}
+
+func stopExistingRun(timeout time.Duration) (bool, int) {
+	info, ok := readPIDFile()
+	if !ok || info.PID == os.Getpid() || !processAlive(info.PID) {
+		if sp, err := stopFilePath(); err == nil {
+			_ = os.Remove(sp)
+		}
+		return false, 0
+	}
+	if sp, err := stopFilePath(); err == nil {
+		_ = os.MkdirAll(filepath.Dir(sp), 0o755)
+		_ = os.WriteFile(sp, []byte("stop\n"), 0o644)
+	}
+	signalTerm(info.PID)
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !processAlive(info.PID) {
+			return true, info.PID
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false, info.PID
+}
+
+func loadViewTemplate(cfg config.Config, name string) (*layout.Template, error) {
+	if v, ok := cfg.Views[name]; ok {
+		return layout.Parse(v.YAML)
+	}
+	return templates.Load(name)
+}
+
+func newRunCmd(opts *rootOpts, cfg config.Config, cfgErr error) *cobra.Command {
 	var tmplName string
 	var interval time.Duration
 	var once bool
 	var dataJSON string
 	var dataFile string
-	var petPackPath string
-	touchDefault := true
-	if cfg.TouchEnabled != nil {
-		touchDefault = *cfg.TouchEnabled
-	}
-	var touchEnabled bool
+	var daemon bool
+	var noReplace bool
+	var configFile string
 
 	cmd := &cobra.Command{
 		Use:   "run",
-		Short: "Render a template continuously while watching daemonless state slots",
+		Short: "Render a view continuously while supervising YAML sources and state slots",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if configFile != "" {
+				loaded, err := config.LoadFile(configFile)
+				if err != nil {
+					return err
+				}
+				cfg = loaded
+				cfgErr = nil
+				if !cmd.Flags().Changed("template") && !cmd.Flags().Changed("view") {
+					tmplName = cfg.ActiveView
+				}
+				if !cmd.Flags().Changed("interval") {
+					interval = cfg.ParseInterval()
+				}
+				if !opts.rotateSet {
+					opts.rotate = cfg.Device.Rotate
+				}
+				if opts.port == "" && cfg.Device.Port != "" {
+					opts.port = cfg.Device.Port
+				}
+			} else if cfgErr != nil {
+				return cfgErr
+			}
+
+			if daemon {
+				stateDir, err := config.StateDir()
+				if err != nil {
+					return err
+				}
+				if err := os.MkdirAll(stateDir, 0o755); err != nil {
+					return err
+				}
+				logPath := filepath.Join(stateDir, "run.log")
+				lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+				if err != nil {
+					return err
+				}
+				defer lf.Close()
+				exe, err := os.Executable()
+				if err != nil {
+					return err
+				}
+				childArgs := make([]string, 0, len(os.Args))
+				for _, a := range os.Args[1:] {
+					if a == "-d" || a == "--daemon" || a == "--daemon=true" {
+						continue
+					}
+					childArgs = append(childArgs, a)
+				}
+				c := exec.Command(exe, childArgs...)
+				c.Stdout = lf
+				c.Stderr = lf
+				detachCmd(c)
+				if err := c.Start(); err != nil {
+					return err
+				}
+				if opts.jsonOut {
+					return emitJSON(map[string]any{"pid": c.Process.Pid, "log": logPath})
+				}
+				fmt.Printf("started msu2driver run in background (pid=%d, log=%s)\n", c.Process.Pid, logPath)
+				return nil
+			}
+
+			// Replace any previously running instance unless --no-replace was explicitly requested.
+			if !noReplace {
+				if stopped, oldPID := stopExistingRun(2500 * time.Millisecond); stopped && !opts.jsonOut {
+					fmt.Printf("stopped previous msu2driver run (pid=%d)\n", oldPID)
+				}
+			}
+
 			lockPath, err := config.LockPath()
 			if err != nil {
 				return err
 			}
-			lock, err := state.AcquireLock(lockPath)
-			if err != nil {
-				return err
+			var lock *state.FileLock
+			if !noReplace {
+				deadline := time.Now().Add(2500 * time.Millisecond)
+				for {
+					lock, err = state.TryAcquireLock(lockPath)
+					if err == nil && lock != nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						return fmt.Errorf("could not acquire device lock (another instance may still be running)")
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			} else {
+				lock, err = state.AcquireLock(lockPath)
+				if err != nil {
+					return err
+				}
 			}
 			defer lock.Release()
+
+			if err := writePIDFile(); err != nil {
+				return err
+			}
+			stopPath, _ := stopFilePath()
+			if stopPath != "" {
+				_ = os.Remove(stopPath)
+			}
+			defer clearRunMarkers()
 
 			dev, err := openDevice(opts)
 			if err != nil {
@@ -195,17 +381,15 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 			if err != nil {
 				return err
 			}
+
 			var petSel *petpack.Selector
-			if petPackPath != "" {
-				m, err := petpack.Load(petPackPath)
-				if err != nil {
-					return err
-				}
-				petSel = petpack.NewSelector(m, nil)
+			if len(cfg.Characters) > 0 {
+				petSel = petpack.NewSelector(cfg.Characters, cfg.ActiveCharacter, nil)
 				if !opts.jsonOut {
-					fmt.Printf("loaded pet pack %s (active=%s)\n", petPackPath, petSel.CharacterName())
+					fmt.Printf("loaded %d character(s) (active=%s)\n", len(cfg.Characters), petSel.CharacterName())
 				}
 			}
+
 			collector := sysmon.New(40)
 			slotsDir, _ := config.SlotsDir()
 			extraBase, err := parseDataJSON(dataJSON, dataFile)
@@ -213,19 +397,20 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 				return err
 			}
 
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			srcMgr := sources.New(func(format string, args ...any) {
+				fmt.Fprintf(os.Stderr, format+"\n", args...)
+			})
+			if !once && len(cfg.Sources) > 0 {
+				srcMgr.Start(ctx, cfg.Sources)
+				defer srcMgr.Stop()
+			}
+
 			sigCh := make(chan os.Signal, 1)
 			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 			defer signal.Stop(sigCh)
-
-			touchDet := touch.New(touch.DefaultConfig())
-			var lastTouchPoll time.Time
-			var hideOverlay bool
-			var snoozed bool
-			var snoozedSig string
-			var snoozedCount int
-			var lastAlertActive bool
-			var lastAlertSig string
-			var lastAlertCount int
 
 			var lastFrame []byte
 			renderOnce := func(force bool) (int, time.Duration, string, error) {
@@ -234,6 +419,8 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 				for k, v := range extraBase {
 					metrics[k] = v
 				}
+				srcMgr.MergeInto(now, metrics)
+
 				activeTmpl := tmplName
 				rotOverride := opts.rotatePtr()
 
@@ -251,7 +438,7 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 
 				if slotsDir != "" {
 					if activeSlots, _ := state.List(slotsDir, false); len(activeSlots) > 0 {
-						// Merge Data from lowest priority to highest so independent sources coexist cleanly.
+						// Merge slot Data from lowest priority to highest so one-shot pushes override sources.
 						for i := len(activeSlots) - 1; i >= 0; i-- {
 							s := activeSlots[i]
 							for k, v := range s.Data {
@@ -280,51 +467,27 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 					}
 				}
 
-				// Apply generic pet pack mood/pat selection when configured.
 				if petSel != nil {
+					if ch, ok := metrics["PetCharacter"].(string); ok {
+						if petSel.SetCharacter(ch) && !opts.jsonOut {
+							fmt.Printf("pet character -> %s\n", ch)
+						}
+					}
 					if mood, ok := metrics["PetMood"].(string); ok {
 						if petSel.SetMood(mood) && !opts.jsonOut {
-							fmt.Printf("pet mood -> %s (%s)\n", mood, filepath.Base(petSel.ActiveImage(now)))
+							fmt.Printf("pet mood -> %s (%s)\n", mood, filepath.Base(petSel.ActiveImage()))
 						}
 					} else {
 						petSel.SetMood("idle")
 					}
-					if imgPath := petSel.ActiveImage(now); imgPath != "" {
-						// Let an explicit higher-priority slot PetImage win only if no pet pack is used.
-						metrics["PetImage"] = imgPath
-					}
-				}
-
-				// Evaluate alert snooze state (never mutates upstream source).
-				sig, count, active := alertSignature(metrics)
-				lastAlertActive, lastAlertSig, lastAlertCount = active, sig, count
-				if !active {
-					snoozed = false
-					snoozedSig = ""
-					snoozedCount = 0
-				} else if snoozed && (sig != snoozedSig || count > snoozedCount) {
-					snoozed = false
-				}
-				if snoozed {
-					metrics["Alert"] = map[string]any{"mode": "none"}
-				}
-
-				// Long-press pure pet mode: render full-screen character without bars/indicators.
-				if hideOverlay {
-					if p, ok := metrics["PetImage"].(string); ok && p != "" {
-						if im, err := layout.LoadImageFile(p); err == nil {
-							deg := opts.rotate
-							if rotOverride != nil {
-								deg = *rotOverride
-							}
-							rot := msn.RotateImage(im, deg)
-							fit := layout.FitCover(rot, msn.PanelWidth, msn.PanelHeight)
-							return sendImg(fit, "pet:pure")
+					if imgPath := petSel.ActiveImage(); imgPath != "" {
+						if _, explicit := metrics["PetImage"]; !explicit {
+							metrics["PetImage"] = imgPath
 						}
 					}
 				}
 
-				t, err := templates.Load(activeTmpl)
+				t, err := loadViewTemplate(cfg, activeTmpl)
 				if err != nil {
 					return 0, 0, activeTmpl, err
 				}
@@ -333,38 +496,6 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 					return 0, 0, activeTmpl, err
 				}
 				return sendImg(img, activeTmpl)
-			}
-
-			handleTouch := func(ev touch.Event, now time.Time) {
-				switch ev {
-				case touch.EventSingleTap:
-					if lastAlertActive && !snoozed {
-						snoozed = true
-						snoozedSig = lastAlertSig
-						snoozedCount = lastAlertCount
-						if !opts.jsonOut {
-							fmt.Printf("touch: single_tap -> dismissed alert (%s count=%d)\n", snoozedSig, snoozedCount)
-						}
-					}
-					if petSel != nil {
-						picked := petSel.TriggerPat(now, 3360*time.Millisecond)
-						if !opts.jsonOut && picked != "" {
-							fmt.Printf("touch: single_tap -> pat (%s)\n", filepath.Base(picked))
-						}
-					}
-				case touch.EventDoubleTap:
-					if petSel != nil {
-						name := petSel.SwitchCharacter()
-						if !opts.jsonOut {
-							fmt.Printf("touch: double_tap -> character %s\n", name)
-						}
-					}
-				case touch.EventLongPress:
-					hideOverlay = !hideOverlay
-					if !opts.jsonOut {
-						fmt.Printf("touch: long_press -> hide_overlay=%v\n", hideOverlay)
-					}
-				}
 			}
 
 			if once {
@@ -385,17 +516,25 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 			// First immediate frame after brief CPU prime.
 			time.Sleep(150 * time.Millisecond)
 			if n, dt, src, err := renderOnce(true); err == nil && !opts.jsonOut {
-				fmt.Printf("running on %s (first frame %s: %dB in %s)\n", dev.Port(), src, n, dt.Round(time.Millisecond))
+				fmt.Printf("running on %s (view=%s, first frame %dB in %s)\n", dev.Port(), src, n, dt.Round(time.Millisecond))
 			} else if err != nil {
 				return err
 			}
 
 			backoff := 1500 * time.Millisecond
+			var lastStopCheck time.Time
 			for {
 				select {
 				case <-sigCh:
 					return nil
 				case <-ticker.C:
+					now := time.Now()
+					if stopPath != "" && now.Sub(lastStopCheck) >= 100*time.Millisecond {
+						lastStopCheck = now
+						if _, err := os.Stat(stopPath); err == nil {
+							return nil
+						}
+					}
 					if dev == nil {
 						nd, err := openDevice(opts)
 						if err != nil {
@@ -411,20 +550,6 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 						backoff = 1500 * time.Millisecond
 						fmt.Fprintf(os.Stderr, "reconnected on %s\n", dev.Port())
 					}
-					if touchEnabled {
-						now := time.Now()
-						if ev := touchDet.Tick(now); ev != touch.EventNone {
-							handleTouch(ev, now)
-						}
-						if now.Sub(lastTouchPoll) >= 100*time.Millisecond {
-							lastTouchPoll = now
-							if adc, err := dev.ReadADC(9); err == nil {
-								if ev := touchDet.Update(now, adc); ev != touch.EventNone {
-									handleTouch(ev, now)
-								}
-							}
-						}
-					}
 					if _, _, _, err := renderOnce(false); err != nil {
 						fmt.Fprintf(os.Stderr, "frame error (%v); closing and cooling down %s...\n", err, backoff)
 						_ = dev.Close()
@@ -436,37 +561,126 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 			}
 		},
 	}
-	cmd.Flags().StringVarP(&tmplName, "template", "t", cfg.Template, "Template name or YAML path")
+	cmd.Flags().StringVarP(&tmplName, "view", "t", cfg.ActiveView, "View/template name or YAML path")
+	cmd.Flags().StringVar(&tmplName, "template", cfg.ActiveView, "Alias for --view")
+	cmd.Flags().StringVar(&configFile, "config", "", "Path to unified config.yml entrypoint")
 	cmd.Flags().DurationVar(&interval, "interval", cfg.ParseInterval(), "Refresh interval")
 	cmd.Flags().BoolVar(&once, "once", false, "Render and send a single frame then exit")
-	cmd.Flags().StringVar(&dataJSON, "data", "", "Extra JSON data merged into template context")
-	cmd.Flags().StringVar(&dataFile, "data-file", "", "JSON file merged into template context")
-	cmd.Flags().StringVar(&petPackPath, "pet-pack", cfg.PetPack, "Pet pack manifest.json path for mood/pat pools")
-	cmd.Flags().BoolVar(&touchEnabled, "touch", touchDefault, "Enable capacitive touch button polling (ADC9)")
+	cmd.Flags().BoolVarP(&daemon, "daemon", "d", false, "Run detached in the background (logs to state/run.log)")
+	cmd.Flags().BoolVar(&noReplace, "no-replace", false, "Fail if another instance holds the device lock instead of replacing it")
+	cmd.Flags().StringVar(&dataJSON, "data", "", "Extra JSON data merged into view context")
+	cmd.Flags().StringVar(&dataFile, "data-file", "", "JSON file merged into view context")
 	return cmd
 }
 
-func alertSignature(metrics map[string]any) (sig string, count int, active bool) {
-	al, ok := metrics["Alert"].(map[string]any)
-	if !ok {
-		return "", 0, false
-	}
-	mode, _ := al["mode"].(string)
-	if mode == "" || mode == "none" {
-		return "", 0, false
-	}
-	colorStr, _ := al["color"].(string)
-	if rawList, ok := metrics["Indicators"].([]any); ok && len(rawList) > 0 {
-		if first, ok := rawList[0].(map[string]any); ok {
-			switch v := first["count"].(type) {
-			case float64:
-				count = int(v)
-			case int:
-				count = v
+func newStopCmd(opts *rootOpts) *cobra.Command {
+	return &cobra.Command{
+		Use:   "stop",
+		Short: "Gracefully stop the running msu2driver instance and its sources",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			stopped, pid := stopExistingRun(3 * time.Second)
+			if opts.jsonOut {
+				return emitJSON(map[string]any{"stopped": stopped, "pid": pid})
 			}
-		}
+			if pid == 0 {
+				fmt.Println("no running msu2driver instance found")
+				return nil
+			}
+			if stopped {
+				fmt.Printf("stopped msu2driver (pid=%d)\n", pid)
+				return nil
+			}
+			return fmt.Errorf("timed out waiting for msu2driver (pid=%d) to exit", pid)
+		},
 	}
-	return mode + "|" + colorStr, count, true
+}
+
+func newConfigCmd(opts *rootOpts) *cobra.Command {
+	var cfgPath string
+	load := func() (config.Config, error) {
+		if cfgPath != "" {
+			return config.LoadFile(cfgPath)
+		}
+		return config.Load()
+	}
+	cc := &cobra.Command{
+		Use:   "config",
+		Short: "Inspect and validate unified YAML configuration",
+	}
+	cc.PersistentFlags().StringVar(&cfgPath, "config", "", "Path to config.yml entrypoint")
+	cc.AddCommand(&cobra.Command{
+		Use:   "check",
+		Short: "Validate config.yml and all imported YAML files",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := load()
+			if err != nil {
+				return err
+			}
+			for name, v := range cfg.Views {
+				if _, err := layout.Parse(v.YAML); err != nil {
+					return fmt.Errorf("view %q (%s): %w", name, v.Origin, err)
+				}
+			}
+			if opts.jsonOut {
+				return emitJSON(map[string]any{
+					"valid":      true,
+					"files":      cfg.Files,
+					"sources":    len(cfg.Sources),
+					"characters": len(cfg.Characters),
+					"views":      len(cfg.Views),
+				})
+			}
+			fmt.Printf("valid (%d file(s), %d source(s), %d character(s), %d view(s))\n",
+				len(cfg.Files), len(cfg.Sources), len(cfg.Characters), len(cfg.Views))
+			for _, f := range cfg.Files {
+				fmt.Printf("  - %s\n", f)
+			}
+			return nil
+		},
+	})
+	cc.AddCommand(&cobra.Command{
+		Use:   "show",
+		Short: "Print merged configuration and provenance",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := load()
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(cfg)
+			}
+			fmt.Printf("active_view: %s\nactive_character: %s\ndevice: baud=%d rotate=%d interval=%s\n",
+				cfg.ActiveView, cfg.ActiveCharacter, cfg.Device.BaudRate, cfg.Device.Rotate, cfg.Device.Interval)
+			names := make([]string, 0, len(cfg.Sources))
+			for k := range cfg.Sources {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			for _, k := range names {
+				s := cfg.Sources[k]
+				fmt.Printf("  source %-12s mode=%-6s enabled=%v pri=%d ttl=%s (%s)\n",
+					k, s.Mode, s.IsEnabled(), s.EffectivePriority(), s.TTL, s.Origin)
+			}
+			cnames := make([]string, 0, len(cfg.Characters))
+			for k := range cfg.Characters {
+				cnames = append(cnames, k)
+			}
+			sort.Strings(cnames)
+			for _, k := range cnames {
+				fmt.Printf("  char   %-12s moods=%d (%s)\n", k, len(cfg.Characters[k].Moods), cfg.Characters[k].Origin)
+			}
+			vnames := make([]string, 0, len(cfg.Views))
+			for k := range cfg.Views {
+				vnames = append(vnames, k)
+			}
+			sort.Strings(vnames)
+			for _, k := range vnames {
+				fmt.Printf("  view   %-12s (%s)\n", k, cfg.Views[k].Origin)
+			}
+			return nil
+		},
+	})
+	return cc
 }
 
 func newPushCmd(opts *rootOpts) *cobra.Command {

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -197,13 +198,26 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 			defer signal.Stop(sigCh)
 
-			renderOnce := func() (int, time.Duration, string, error) {
+			var lastFrame []byte
+			renderOnce := func(force bool) (int, time.Duration, string, error) {
 				metrics := collector.Snapshot()
 				for k, v := range extraBase {
 					metrics[k] = v
 				}
 				activeTmpl := tmplName
 				rotOverride := opts.rotatePtr()
+
+				sendImg := func(img image.Image, src string) (int, time.Duration, string, error) {
+					rgb565 := msn.ImageToRGB565(img, msn.PanelWidth, msn.PanelHeight)
+					if !force && bytes.Equal(rgb565, lastFrame) {
+						return 0, 0, src, nil
+					}
+					n, dt, err := dev.WriteImage(img, opts.compress)
+					if err == nil {
+						lastFrame = rgb565
+					}
+					return n, dt, src, err
+				}
 
 				if slotsDir != "" {
 					if slot, _ := state.Active(slotsDir); slot != nil {
@@ -216,8 +230,7 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 								}
 								rot := msn.RotateImage(im, deg)
 								fit := layout.FitCover(rot, msn.PanelWidth, msn.PanelHeight)
-								n, dt, err := dev.WriteImage(fit, opts.compress)
-								return n, dt, "slot:" + slot.Name + ":image", err
+								return sendImg(fit, "slot:"+slot.Name+":image")
 							}
 						}
 						if slot.Template != "" {
@@ -240,13 +253,12 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 				if err != nil {
 					return 0, 0, activeTmpl, err
 				}
-				n, dt, err := dev.WriteImage(img, opts.compress)
-				return n, dt, activeTmpl, err
+				return sendImg(img, activeTmpl)
 			}
 
 			if once {
 				time.Sleep(150 * time.Millisecond)
-				n, dt, src, err := renderOnce()
+				n, dt, src, err := renderOnce(true)
 				if err != nil {
 					return err
 				}
@@ -261,7 +273,7 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 			defer ticker.Stop()
 			// First immediate frame after brief CPU prime.
 			time.Sleep(150 * time.Millisecond)
-			if n, dt, src, err := renderOnce(); err == nil && !opts.jsonOut {
+			if n, dt, src, err := renderOnce(true); err == nil && !opts.jsonOut {
 				fmt.Printf("running on %s (first frame %s: %dB in %s)\n", dev.Port(), src, n, dt.Round(time.Millisecond))
 			} else if err != nil {
 				return err
@@ -280,12 +292,14 @@ func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
 							continue
 						}
 						dev = nd
+						lastFrame = nil
 						fmt.Fprintf(os.Stderr, "reconnected on %s\n", dev.Port())
 					}
-					if _, _, _, err := renderOnce(); err != nil {
+					if _, _, _, err := renderOnce(false); err != nil {
 						fmt.Fprintf(os.Stderr, "frame error (%v); reconnecting...\n", err)
 						_ = dev.Close()
 						dev = nil
+						lastFrame = nil
 						time.Sleep(300 * time.Millisecond)
 					}
 				}

@@ -1,5 +1,5 @@
 name: pet-portrait
-description: Full-height 80x160 character portrait with translucent flush 3-row CPU/GPU/MEM bars
+description: Full-height 80x160 character portrait with auto-sizing translucent indicators, CPU/GPU/MEM bars, and edge alerts
 width: 80
 height: 160
 rotate: 90
@@ -14,11 +14,13 @@ root:
         - type: spacer
           flex: 1
         - type: column
-          height: 36
           background: "#09111eb8"
           padding: [2, 1, 1, 2]
           gap: 1
           children:
+            - type: indicators
+              data_key: Indicators
+              scale: 2
             - type: row
               height: 10
               gap: 2
@@ -79,3 +81,6 @@ root:
                       color: "#ffaf41"
                     - gte: 95
                       color: "#ff645a"
+    - type: edge_alert
+      data_key: Alert
+      thickness: 2

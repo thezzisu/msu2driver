@@ -63,6 +63,8 @@ type Node struct {
 	Scale      int         `yaml:"scale,omitempty" json:"scale,omitempty"`
 	Rules      []ColorRule `yaml:"rules,omitempty" json:"rules,omitempty"`
 	Src        string      `yaml:"src,omitempty" json:"src,omitempty"`
+	DataKey    string      `yaml:"data_key,omitempty" json:"data_key,omitempty"`
+	Thickness  int         `yaml:"thickness,omitempty" json:"thickness,omitempty"`
 	Rows       []string    `yaml:"rows,omitempty" json:"rows,omitempty"` // inline 1-bit pixel art ('#' or '1' = on)
 	Children   []Node      `yaml:"children,omitempty" json:"children,omitempty"`
 }
@@ -113,7 +115,7 @@ func (t *Template) Validate() error {
 
 func validateNode(n Node, path string) error {
 	switch n.Type {
-	case "column", "row", "stack", "text", "bar", "sparkline", "rect", "image", "bitmap", "spacer":
+	case "column", "row", "stack", "text", "bar", "sparkline", "rect", "image", "bitmap", "spacer", "indicators", "edge_alert":
 	default:
 		return fmt.Errorf("%s: unknown node type %q", path, n.Type)
 	}
@@ -373,18 +375,119 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 		if p == "" {
 			return
 		}
-		im, err := loadAnimatedFrame(p)
+		im, err := loadAnimatedFrameAt(p, nowMillis(data))
 		if err != nil {
 			return
 		}
 		fitted := FitCover(im, inner.Dx(), inner.Dy())
 		draw.Draw(dst, inner, fitted, image.Point{}, draw.Over)
+	case "indicators":
+		items := extractIndicators(n.DataKey, data)
+		if len(items) == 0 {
+			return
+		}
+		scale := n.Scale
+		if scale < 1 {
+			scale = 2
+		}
+		slotCount := len(items)
+		totalW := inner.Dx()
+		for i, item := range items {
+			x0 := inner.Min.X + (totalW*i)/slotCount
+			x1 := inner.Min.X + (totalW*(i+1))/slotCount
+			slotW := x1 - x0
+			txt := strconv.Itoa(item.Count)
+			digW := measureCompactDigits(bf, txt, scale, 1)
+			dotSz := 4
+			if scale == 1 {
+				dotSz = 3
+			}
+			gap := 2
+			groupW := dotSz + gap + digW
+			gx := x0 + (slotW-groupW)/2
+			if gx < x0 {
+				gx = x0
+			}
+			col := color.RGBA{255, 255, 255, 255}
+			if c, err := ParseColor(item.Color); err == nil {
+				col = c
+			}
+			dy := inner.Min.Y + (inner.Dy()-dotSz)/2
+			drawPixelDot(dst, gx, dy, dotSz, col)
+			th := 7 * scale
+			ty := inner.Min.Y + (inner.Dy()-th)/2
+			drawCompactDigits(dst, bf, gx+dotSz+gap, ty, txt, col, scale, 1)
+		}
+	case "edge_alert":
+		al, ok := extractAlert(n.DataKey, data)
+		if !ok || al.Mode == "" || al.Mode == "none" {
+			return
+		}
+		col, err := ParseColor(al.Color)
+		if err != nil {
+			return
+		}
+		thick := al.Thickness
+		if thick <= 0 {
+			thick = n.Thickness
+		}
+		if thick <= 0 {
+			thick = 2
+		}
+		period := al.PeriodMs
+		if period <= 0 {
+			if al.Mode == "blink" {
+				period = 600
+			} else {
+				period = 3000
+			}
+		}
+		phase := float64(nowMillis(data)%int64(period)) / float64(period)
+		var alpha float64
+		switch al.Mode {
+		case "blink":
+			if phase < 0.42 {
+				alpha = 0.94
+			} else {
+				alpha = 0.0
+			}
+		case "breathe":
+			// Smooth cosine wave: 0.14 <-> 0.88
+			wave := 0.5 - 0.5*math.Cos(phase*2*math.Pi)
+			alpha = 0.14 + 0.74*wave
+		case "solid":
+			alpha = 0.90
+		default:
+			return
+		}
+		if alpha <= 0.01 {
+			return
+		}
+		col.A = uint8(math.Round(alpha * 255))
+		// Four non-overlapping edge bars.
+		fillRect(dst, image.Rect(r.Min.X, r.Min.Y, r.Max.X, r.Min.Y+thick), col)
+		fillRect(dst, image.Rect(r.Min.X, r.Max.Y-thick, r.Max.X, r.Max.Y), col)
+		fillRect(dst, image.Rect(r.Min.X, r.Min.Y+thick, r.Min.X+thick, r.Max.Y-thick), col)
+		fillRect(dst, image.Rect(r.Max.X-thick, r.Min.Y+thick, r.Max.X, r.Max.Y-thick), col)
 	}
 }
 
 func measureNatural(n Node, bf *font.BitmapFont, data map[string]any, vertical bool) int {
 	pt, pr, pb, pl := pad4(n.Padding)
 	if vertical {
+		if n.Type == "indicators" {
+			if len(extractIndicators(n.DataKey, data)) == 0 {
+				return 0
+			}
+			if n.Height > 0 {
+				return n.Height
+			}
+			s := n.Scale
+			if s < 1 {
+				s = 2
+			}
+			return 7*s + 2 + pt + pb
+		}
 		if n.Height > 0 {
 			return n.Height
 		}
@@ -405,11 +508,17 @@ func measureNatural(n Node, bf *font.BitmapFont, data map[string]any, vertical b
 			return len(n.Rows)*s + pt + pb
 		case "column":
 			sum := pt + pb
-			for i, ch := range n.Children {
-				if i > 0 {
+			visible := 0
+			for _, ch := range n.Children {
+				h := measureNatural(ch, bf, data, true)
+				if ch.Type == "indicators" && h == 0 {
+					continue
+				}
+				if visible > 0 {
 					sum += n.Gap
 				}
-				sum += measureNatural(ch, bf, data, true)
+				sum += h
+				visible++
 			}
 			return sum
 		default:
@@ -461,6 +570,12 @@ func layoutLinear(dst *image.RGBA, area image.Rectangle, n Node, data map[string
 			flexSum += ch.Flex
 			continue
 		}
+		if vertical && ch.Type == "indicators" {
+			sz := measureNatural(ch, bf, data, true)
+			sizes[i] = sz
+			fixedSum += sz
+			continue
+		}
 		if (vertical && ch.Height > 0) || (!vertical && ch.Width > 0) {
 			if vertical {
 				sizes[i] = ch.Height
@@ -509,6 +624,9 @@ func layoutLinear(dst *image.RGBA, area image.Rectangle, n Node, data map[string
 		betweenGap = n.Gap + rem/(count-1)
 	}
 	for i, ch := range n.Children {
+		if sizes[i] <= 0 {
+			continue
+		}
 		var cr image.Rectangle
 		if vertical {
 			y0 := area.Min.Y + pos
@@ -718,8 +836,8 @@ func LoadImageFile(path string) (image.Image, error) {
 	return cm.frames[0], nil
 }
 
-// loadAnimatedFrame returns the current frame for animated GIFs based on wall clock.
-func loadAnimatedFrame(path string) (image.Image, error) {
+// loadAnimatedFrameAt returns the GIF frame corresponding to nowMs (milliseconds).
+func loadAnimatedFrameAt(path string, nowMs int64) (image.Image, error) {
 	cm, err := loadCachedMedia(path)
 	if err != nil {
 		return nil, err
@@ -727,7 +845,10 @@ func loadAnimatedFrame(path string) (image.Image, error) {
 	if len(cm.frames) == 1 || cm.total <= 0 {
 		return cm.frames[0], nil
 	}
-	pos := time.Duration(time.Now().UnixNano()) % cm.total
+	pos := (time.Duration(nowMs) * time.Millisecond) % cm.total
+	if pos < 0 {
+		pos += cm.total
+	}
 	var acc time.Duration
 	for i, d := range cm.delays {
 		acc += d
@@ -736,6 +857,171 @@ func loadAnimatedFrame(path string) (image.Image, error) {
 		}
 	}
 	return cm.frames[len(cm.frames)-1], nil
+}
+
+type IndicatorItem struct {
+	Color string `json:"color"`
+	Count int    `json:"count"`
+}
+
+type AlertSpec struct {
+	Mode      string `json:"mode"` // none | blink | breathe | solid
+	Color     string `json:"color"`
+	PeriodMs  int    `json:"period_ms"`
+	Thickness int    `json:"thickness"`
+}
+
+func nowMillis(data map[string]any) int64 {
+	if raw, ok := data["NowMs"]; ok {
+		switch v := raw.(type) {
+		case int64:
+			return v
+		case int:
+			return int64(v)
+		case float64:
+			return int64(v)
+		}
+	}
+	return time.Now().UnixMilli()
+}
+
+func extractIndicators(key string, data map[string]any) []IndicatorItem {
+	if key == "" {
+		return nil
+	}
+	raw, ok := data[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	var out []IndicatorItem
+	switch v := raw.(type) {
+	case []IndicatorItem:
+		for _, it := range v {
+			if it.Count > 0 {
+				out = append(out, it)
+			}
+		}
+	case []any:
+		for _, entry := range v {
+			m, ok := entry.(map[string]any)
+			if !ok {
+				continue
+			}
+			it := IndicatorItem{}
+			if cs, ok := m["color"].(string); ok {
+				it.Color = cs
+			}
+			switch cv := m["count"].(type) {
+			case float64:
+				it.Count = int(cv)
+			case int:
+				it.Count = cv
+			}
+			if it.Count > 0 {
+				out = append(out, it)
+			}
+		}
+	}
+	return out
+}
+
+func extractAlert(key string, data map[string]any) (AlertSpec, bool) {
+	if key == "" {
+		return AlertSpec{}, false
+	}
+	raw, ok := data[key]
+	if !ok || raw == nil {
+		return AlertSpec{}, false
+	}
+	switch v := raw.(type) {
+	case AlertSpec:
+		return v, true
+	case map[string]any:
+		a := AlertSpec{}
+		if s, ok := v["mode"].(string); ok {
+			a.Mode = s
+		}
+		if s, ok := v["color"].(string); ok {
+			a.Color = s
+		}
+		switch pv := v["period_ms"].(type) {
+		case float64:
+			a.PeriodMs = int(pv)
+		case int:
+			a.PeriodMs = pv
+		}
+		switch tv := v["thickness"].(type) {
+		case float64:
+			a.Thickness = int(tv)
+		case int:
+			a.Thickness = tv
+		}
+		return a, true
+	}
+	return AlertSpec{}, false
+}
+
+func drawPixelDot(dst *image.RGBA, x, y, sz int, col color.RGBA) {
+	for dy := 0; dy < sz; dy++ {
+		for dx := 0; dx < sz; dx++ {
+			if sz >= 4 && (dx == 0 || dx == sz-1) && (dy == 0 || dy == sz-1) {
+				continue
+			}
+			dst.Set(x+dx, y+dy, col)
+		}
+	}
+}
+
+func measureCompactDigits(bf *font.BitmapFont, s string, scale, gap int) int {
+	total := 0
+	for i, r := range s {
+		g, ok := bf.Glyphs[r]
+		if !ok {
+			continue
+		}
+		if i > 0 {
+			total += gap
+		}
+		total += g.W * scale
+	}
+	return total
+}
+
+func drawCompactDigits(dst *image.RGBA, bf *font.BitmapFont, x, y int, s string, col color.RGBA, scale, gap int) {
+	cx := x
+	bounds := dst.Bounds()
+	for i, r := range s {
+		g, ok := bf.Glyphs[r]
+		if !ok {
+			continue
+		}
+		if i > 0 {
+			cx += gap
+		}
+		rowBytes := (g.W + 7) / 8
+		for row := 0; row < g.H; row++ {
+			for colIdx := 0; colIdx < g.W; colIdx++ {
+				b := g.Bitmap[row*rowBytes+colIdx/8]
+				if (b & (1 << uint(7-(colIdx%8)))) == 0 {
+					continue
+				}
+				for sy := 0; sy < scale; sy++ {
+					py := y + row*scale + sy
+					if py < bounds.Min.Y || py >= bounds.Max.Y {
+						continue
+					}
+					for sx := 0; sx < scale; sx++ {
+						px := cx + colIdx*scale + sx
+						if px < bounds.Min.X || px >= bounds.Max.X {
+							continue
+						}
+						dst.Set(px, py, col)
+					}
+				}
+			}
+		}
+		cx += g.W * scale
+	}
 }
 
 func loadCachedMedia(path string) (*cachedMedia, error) {

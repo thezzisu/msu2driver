@@ -67,3 +67,61 @@ root:
 		t.Fatalf("unexpected rotated bounds: %v", rimg.Bounds())
 	}
 }
+
+func TestIndicatorsCollapseAndEdgeAlert(t *testing.T) {
+	tmpl, err := Parse([]byte(`
+name: ind-test
+width: 80
+height: 160
+rotate: 90
+background: "#0b1626"
+root:
+  type: stack
+  children:
+    - type: column
+      children:
+        - type: spacer
+          flex: 1
+        - type: column
+          background: "#09111eb8"
+          padding: [2, 1, 1, 2]
+          gap: 1
+          children:
+            - type: indicators
+              data_key: Indicators
+              scale: 2
+            - type: row
+              height: 10
+              children:
+                - type: text
+                  text: "CPU"
+    - type: edge_alert
+      data_key: Alert
+      thickness: 2
+`))
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	// Empty -> collapsed (no panic, valid dimensions)
+	if _, err := tmpl.Render(map[string]any{"NowMs": int64(0)}, nil, nil, false); err != nil {
+		t.Fatalf("Render empty error: %v", err)
+	}
+	// Extreme 99 / 99 / 99 + blink ON
+	img, err := tmpl.Render(map[string]any{
+		"NowMs": int64(50),
+		"Indicators": []IndicatorItem{
+			{Color: "#f38ba8", Count: 99},
+			{Color: "#a6e3a1", Count: 99},
+			{Color: "#94e2d5", Count: 99},
+		},
+		"Alert": AlertSpec{Mode: "blink", Color: "#f38ba8", PeriodMs: 600, Thickness: 2},
+	}, nil, nil, false)
+	if err != nil {
+		t.Fatalf("Render extreme error: %v", err)
+	}
+	// Edge pixel should be red-tinted when blink is ON.
+	px := img.RGBAAt(0, 0)
+	if px.R < 200 || px.G > 160 {
+		t.Fatalf("expected blink edge pixel near #f38ba8, got %+v", px)
+	}
+}

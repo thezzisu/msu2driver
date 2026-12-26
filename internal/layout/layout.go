@@ -992,10 +992,51 @@ func measureCompactDigits(bf *font.BitmapFont, s string, scale, gap int) int {
 	return total
 }
 
+// compactDigitOverrides replaces glyphs that are ambiguous when scaled up in tiny indicator strips.
+var compactDigitOverrides = map[rune][]string{
+	'4': {
+		"#..#",
+		"#..#",
+		"#..#",
+		"####",
+		"...#",
+		"...#",
+		"...#",
+	},
+}
+
 func drawCompactDigits(dst *image.RGBA, bf *font.BitmapFont, x, y int, s string, col color.RGBA, scale, gap int) {
 	cx := x
 	bounds := dst.Bounds()
 	for i, r := range s {
+		if rows, ok := compactDigitOverrides[r]; ok && len(rows) > 0 {
+			if i > 0 {
+				cx += gap
+			}
+			w := len(rows[0])
+			for row, line := range rows {
+				for colIdx, ch := range line {
+					if ch != '#' {
+						continue
+					}
+					for sy := 0; sy < scale; sy++ {
+						py := y + row*scale + sy
+						if py < bounds.Min.Y || py >= bounds.Max.Y {
+							continue
+						}
+						for sx := 0; sx < scale; sx++ {
+							px := cx + colIdx*scale + sx
+							if px < bounds.Min.X || px >= bounds.Max.X {
+								continue
+							}
+							dst.Set(px, py, col)
+						}
+					}
+				}
+			}
+			cx += w * scale
+			continue
+		}
 		g, ok := bf.Glyphs[r]
 		if !ok {
 			continue

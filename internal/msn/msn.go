@@ -53,6 +53,9 @@ func Open(portName string, baudRate int) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", portName, err)
 	}
+	// Assert DTR/RTS to match pyserial / vendor MSU2_MINI demo behavior on Windows usbser.sys.
+	_ = p.SetDTR(true)
+	_ = p.SetRTS(true)
 	_ = p.SetReadTimeout(150 * time.Millisecond)
 	return &Client{
 		portName: portName,
@@ -137,13 +140,19 @@ func (c *Client) Handshake(timeout time.Duration) (int, error) {
 					d1, d2 := buf[i+4], buf[i+5]
 					if d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9' {
 						ver := int(d1-'0')*10 + int(d2-'0')
-						if err := c.sendMSNCNAndWait(time.Second); err != nil {
-							return 0, err
+						var lastErr error
+						for attempt := 0; attempt < 5; attempt++ {
+							if err := c.sendMSNCNAndWait(500*time.Millisecond, attempt == 0); err == nil {
+								c.Version = ver
+								_ = c.port.ResetInputBuffer()
+								_ = c.port.ResetOutputBuffer()
+								return ver, nil
+							} else {
+								lastErr = err
+							}
+							time.Sleep(100 * time.Millisecond)
 						}
-						c.Version = ver
-						_ = c.port.ResetInputBuffer()
-						_ = c.port.ResetOutputBuffer()
-						return ver, nil
+						return 0, lastErr
 					}
 				}
 			}
@@ -152,18 +161,23 @@ func (c *Client) Handshake(timeout time.Duration) (int, error) {
 		}
 	}
 	// Fallback: already connected state.
-	if err := c.sendMSNCNAndWait(time.Second); err == nil {
-		c.Version = -1
-		_ = c.port.ResetInputBuffer()
-		_ = c.port.ResetOutputBuffer()
-		return -1, nil
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := c.sendMSNCNAndWait(500*time.Millisecond, attempt == 0); err == nil {
+			c.Version = -1
+			_ = c.port.ResetInputBuffer()
+			_ = c.port.ResetOutputBuffer()
+			return -1, nil
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	return 0, fmt.Errorf("no MSN beacon or MSNCN ack on %s (saw %x)", c.portName, buf)
 }
 
-func (c *Client) sendMSNCNAndWait(timeout time.Duration) error {
+func (c *Client) sendMSNCNAndWait(timeout time.Duration, flushBefore bool) error {
 	want := []byte{0, 'M', 'S', 'N', 'C', 'N'}
-	_ = c.port.ResetInputBuffer()
+	if flushBefore {
+		_ = c.port.ResetInputBuffer()
+	}
 	if err := c.writeAll(want); err != nil {
 		return fmt.Errorf("send MSNCN: %w", err)
 	}

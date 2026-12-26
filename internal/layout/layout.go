@@ -398,11 +398,14 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 			slotW := x1 - x0
 			txt := strconv.Itoa(item.Count)
 			digW := measureCompactDigits(bf, txt, scale, 1)
-			dotSz := 4
+			dotSz := 6
 			if scale == 1 {
-				dotSz = 3
+				dotSz = 4
 			}
 			gap := 2
+			if dotSz+gap+digW > slotW-2 {
+				gap = 1
+			}
 			groupW := dotSz + gap + digW
 			gx := x0 + (slotW-groupW)/2
 			if gx < x0 {

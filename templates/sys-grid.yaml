@@ -1,0 +1,100 @@
+name: sys-grid
+description: Landscape 160x80 2x2 summary cards with inline pixel icon and CPU sparkline
+width: 160
+height: 80
+rotate: 0
+background: "#090d14"
+root:
+  type: column
+  padding: [2, 2]
+  gap: 2
+  children:
+    - type: row
+      flex: 1
+      gap: 2
+      children:
+        - type: column
+          flex: 1
+          padding: [2, 4]
+          background: "#111a28"
+          border: "#25364f"
+          children:
+            - type: row
+              height: 10
+              gap: 3
+              children:
+                - type: bitmap
+                  color: "#50dc8c"
+                  rows:
+                    - ".#.#."
+                    - "#####"
+                    - "#...#"
+                    - "#####"
+                    - ".#.#."
+                - type: text
+                  text: "CPU"
+                  color: "#94a3b8"
+            - type: text
+              flex: 1
+              text: '{{printf "%.0f%%" .CPU}}'
+              color: "#50dc8c"
+              scale: 2
+              align: center
+        - type: column
+          flex: 1
+          padding: [2, 4]
+          background: "#111a28"
+          border: "#25364f"
+          children:
+            - type: row
+              height: 10
+              gap: 3
+              children:
+                - type: bitmap
+                  color: "#55afff"
+                  rows:
+                    - "#####"
+                    - "#.#.#"
+                    - "#####"
+                    - ".#.#."
+                    - "#####"
+                - type: text
+                  text: "RAM"
+                  color: "#94a3b8"
+            - type: text
+              flex: 1
+              text: '{{printf "%.0f%%" .RAM}}'
+              color: "#55afff"
+              scale: 2
+              align: center
+    - type: row
+      height: 28
+      gap: 2
+      children:
+        - type: column
+          flex: 2
+          padding: [2, 3]
+          background: "#111a28"
+          border: "#25364f"
+          children:
+            - type: sparkline
+              flex: 1
+              series: CPUHistory
+              color: "#38bdf8"
+              min: 0
+              max: 100
+        - type: column
+          flex: 1
+          padding: [2, 3]
+          background: "#111a28"
+          border: "#25364f"
+          justify: center
+          children:
+            - type: text
+              text: "{{.TimeHM}}"
+              color: "#e2e8f0"
+              align: center
+            - type: text
+              text: 'D{{printf "%.0f%%" .Disk}}'
+              color: "#c084fc"
+              align: center

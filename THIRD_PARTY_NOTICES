@@ -1,0 +1,14 @@
+THIRD-PARTY NOTICES
+===================
+
+This binary embeds the following third-party bitmap font data (packed from BDF
+into the compact M2BF format):
+
+1. Fusion Pixel Font 10px Monospaced (zh_hans, v2026.11.10)
+   Upstream: https://github.com/TakWolf/fusion-pixel-font
+   License: SIL Open Font License, Version 1.1 (OFL-1.1)
+   Full license texts are distributed under assets/licenses/fusion-pixel/:
+     - OFL.txt
+     - LICENSES/ark-pixel/OFL.txt
+     - LICENSES/boutique-bitmap-9x9/OFL.txt
+     - LICENSES/galmuri/LICENSE.txt

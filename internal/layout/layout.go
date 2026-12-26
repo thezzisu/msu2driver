@@ -1,0 +1,753 @@
+package layout
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"text/template"
+
+	"github.com/thezzisu/msu2driver/internal/font"
+	"github.com/thezzisu/msu2driver/internal/msn"
+	"gopkg.in/yaml.v3"
+)
+
+// Template describes a declarative 160x80 or 80x160 MSU2_MINI layout.
+type Template struct {
+	Name        string `yaml:"name" json:"name"`
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
+	Width       int    `yaml:"width,omitempty" json:"width,omitempty"`
+	Height      int    `yaml:"height,omitempty" json:"height,omitempty"`
+	Rotate      int    `yaml:"rotate,omitempty" json:"rotate,omitempty"` // 0, 90, 180, 270
+	Background  string `yaml:"background,omitempty" json:"background,omitempty"`
+	Root        Node   `yaml:"root" json:"root"`
+}
+
+// ColorRule overrides a color when a numeric expression meets a threshold.
+type ColorRule struct {
+	GTE   *float64 `yaml:"gte,omitempty" json:"gte,omitempty"`
+	LTE   *float64 `yaml:"lte,omitempty" json:"lte,omitempty"`
+	Color string   `yaml:"color" json:"color"`
+}
+
+// Node represents a layout container or widget in the Ink-inspired flex tree.
+type Node struct {
+	Type       string      `yaml:"type" json:"type"` // column | row | stack | text | bar | sparkline | rect | image | bitmap | spacer
+	Width      int         `yaml:"width,omitempty" json:"width,omitempty"`
+	Height     int         `yaml:"height,omitempty" json:"height,omitempty"`
+	Flex       int         `yaml:"flex,omitempty" json:"flex,omitempty"`
+	Padding    []int       `yaml:"padding,omitempty" json:"padding,omitempty"` // [all] | [v,h] | [t,r,b,l]
+	Gap        int         `yaml:"gap,omitempty" json:"gap,omitempty"`
+	Align      string      `yaml:"align,omitempty" json:"align,omitempty"`     // start | center | end
+	Justify    string      `yaml:"justify,omitempty" json:"justify,omitempty"` // start | center | end | between
+	Background string      `yaml:"background,omitempty" json:"background,omitempty"`
+	Border     string      `yaml:"border,omitempty" json:"border,omitempty"`
+	Radius     int         `yaml:"radius,omitempty" json:"radius,omitempty"`
+	Text       string      `yaml:"text,omitempty" json:"text,omitempty"`
+	Value      string      `yaml:"value,omitempty" json:"value,omitempty"` // numeric template expression for bar/rules
+	Series     string      `yaml:"series,omitempty" json:"series,omitempty"`
+	Min        float64     `yaml:"min,omitempty" json:"min,omitempty"`
+	Max        float64     `yaml:"max,omitempty" json:"max,omitempty"`
+	Color      string      `yaml:"color,omitempty" json:"color,omitempty"`
+	TrackColor string      `yaml:"track_color,omitempty" json:"track_color,omitempty"`
+	Scale      int         `yaml:"scale,omitempty" json:"scale,omitempty"`
+	Rules      []ColorRule `yaml:"rules,omitempty" json:"rules,omitempty"`
+	Src        string      `yaml:"src,omitempty" json:"src,omitempty"`
+	Rows       []string    `yaml:"rows,omitempty" json:"rows,omitempty"` // inline 1-bit pixel art ('#' or '1' = on)
+	Children   []Node      `yaml:"children,omitempty" json:"children,omitempty"`
+}
+
+// Parse decodes and validates a YAML template.
+func Parse(data []byte) (*Template, error) {
+	var t Template
+	if err := yaml.Unmarshal(data, &t); err != nil {
+		return nil, fmt.Errorf("parse template yaml: %w", err)
+	}
+	if t.Width == 0 {
+		if t.Rotate == 90 || t.Rotate == 270 {
+			t.Width = msn.PanelHeight
+		} else {
+			t.Width = msn.PanelWidth
+		}
+	}
+	if t.Height == 0 {
+		if t.Rotate == 90 || t.Rotate == 270 {
+			t.Height = msn.PanelWidth
+		} else {
+			t.Height = msn.PanelHeight
+		}
+	}
+	if err := t.Validate(); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// Validate checks layout constraints and widget types.
+func (t *Template) Validate() error {
+	if t.Width <= 0 || t.Height <= 0 || t.Width > 320 || t.Height > 320 {
+		return fmt.Errorf("invalid template dimensions %dx%d", t.Width, t.Height)
+	}
+	switch t.Rotate {
+	case 0, 90, 180, 270:
+	default:
+		return fmt.Errorf("invalid rotate %d (allowed: 0, 90, 180, 270)", t.Rotate)
+	}
+	if t.Background != "" {
+		if _, err := ParseColor(t.Background); err != nil {
+			return fmt.Errorf("background: %w", err)
+		}
+	}
+	return validateNode(t.Root, "root")
+}
+
+func validateNode(n Node, path string) error {
+	switch n.Type {
+	case "column", "row", "stack", "text", "bar", "sparkline", "rect", "image", "bitmap", "spacer":
+	default:
+		return fmt.Errorf("%s: unknown node type %q", path, n.Type)
+	}
+	for _, field := range []struct {
+		name, val string
+	}{
+		{"color", n.Color},
+		{"background", n.Background},
+		{"border", n.Border},
+		{"track_color", n.TrackColor},
+	} {
+		if field.val != "" {
+			if _, err := ParseColor(field.val); err != nil {
+				return fmt.Errorf("%s.%s: %w", path, field.name, err)
+			}
+		}
+	}
+	for i, r := range n.Rules {
+		if _, err := ParseColor(r.Color); err != nil {
+			return fmt.Errorf("%s.rules[%d].color: %w", path, i, err)
+		}
+	}
+	for i, ch := range n.Children {
+		if err := validateNode(ch, fmt.Sprintf("%s.children[%d]", path, i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Render evaluates templates against data and draws onto a canvas of size (t.Width, t.Height).
+// When applyRotate is true, returns a 160x80 physical panel image rotated according to rotateOverride
+// (if non-nil) or t.Rotate.
+func (t *Template) Render(data map[string]any, bf *font.BitmapFont, rotateOverride *int, applyRotate bool) (*image.RGBA, error) {
+	if bf == nil {
+		var err error
+		bf, err = font.Default()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if data == nil {
+		data = map[string]any{}
+	}
+	canvas := image.NewRGBA(image.Rect(0, 0, t.Width, t.Height))
+	bg := color.RGBA{10, 14, 22, 255}
+	if t.Background != "" {
+		bg, _ = ParseColor(t.Background)
+	}
+	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{bg}, image.Point{}, draw.Src)
+
+	r := image.Rect(0, 0, t.Width, t.Height)
+	drawNode(canvas, r, t.Root, data, bf)
+
+	if !applyRotate {
+		return canvas, nil
+	}
+	deg := t.Rotate
+	if rotateOverride != nil {
+		deg = *rotateOverride
+	}
+	if deg == 0 && (t.Width == msn.PanelHeight && t.Height == msn.PanelWidth) {
+		deg = 90
+	}
+	rotated := msn.RotateImage(canvas, deg)
+	return FitCover(rotated, msn.PanelWidth, msn.PanelHeight), nil
+}
+
+func pad4(p []int) (top, right, bottom, left int) {
+	switch len(p) {
+	case 1:
+		return p[0], p[0], p[0], p[0]
+	case 2:
+		return p[0], p[1], p[0], p[1]
+	case 3:
+		return p[0], p[1], p[2], p[1]
+	case 4:
+		return p[0], p[1], p[2], p[3]
+	default:
+		return 0, 0, 0, 0
+	}
+}
+
+func drawBoxChrome(dst *image.RGBA, r image.Rectangle, n Node) {
+	if n.Background != "" {
+		if c, err := ParseColor(n.Background); err == nil {
+			fillRect(dst, r, c)
+		}
+	}
+	if n.Border != "" {
+		if c, err := ParseColor(n.Border); err == nil {
+			strokeRect(dst, r, c)
+		}
+	}
+}
+
+func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, bf *font.BitmapFont) {
+	if r.Empty() {
+		return
+	}
+	drawBoxChrome(dst, r, n)
+	pt, pr, pb, pl := pad4(n.Padding)
+	inner := image.Rect(r.Min.X+pl, r.Min.Y+pt, r.Max.X-pr, r.Max.Y-pb)
+	if inner.Empty() {
+		return
+	}
+
+	switch n.Type {
+	case "spacer", "rect":
+		return
+	case "stack":
+		for _, ch := range n.Children {
+			drawNode(dst, inner, ch, data, bf)
+		}
+	case "column":
+		layoutLinear(dst, inner, n, data, bf, true)
+	case "row":
+		layoutLinear(dst, inner, n, data, bf, false)
+	case "text":
+		s := evalText(n.Text, data)
+		col := resolveColor(n.Color, color.RGBA{230, 238, 250, 255}, n.Value, n.Rules, data)
+		scale := n.Scale
+		if scale < 1 {
+			scale = 1
+		}
+		tw := bf.Measure(s, scale)
+		th := bf.LineHeight(scale)
+		x := inner.Min.X
+		switch n.Align {
+		case "center":
+			x = inner.Min.X + (inner.Dx()-tw)/2
+		case "end", "right":
+			x = inner.Max.X - tw
+		}
+		y := inner.Min.Y + (inner.Dy()-th)/2
+		if y < inner.Min.Y {
+			y = inner.Min.Y
+		}
+		bf.DrawString(dst, x, y, s, col, scale)
+	case "bar":
+		maxV := n.Max
+		if maxV <= n.Min {
+			maxV = 100
+		}
+		val := evalFloat(n.Value, data)
+		ratio := (val - n.Min) / (maxV - n.Min)
+		if ratio < 0 {
+			ratio = 0
+		}
+		if ratio > 1 {
+			ratio = 1
+		}
+		track := color.RGBA{26, 36, 52, 255}
+		if n.TrackColor != "" {
+			if c, err := ParseColor(n.TrackColor); err == nil {
+				track = c
+			}
+		}
+		fill := resolveColor(n.Color, color.RGBA{80, 220, 140, 255}, n.Value, n.Rules, data)
+		border := color.RGBA{55, 70, 92, 255}
+		if n.Border != "" {
+			if c, err := ParseColor(n.Border); err == nil {
+				border = c
+			}
+		}
+		// Ensure crisp vertical centering inside taller boxes.
+		br := r
+		if n.Height > 0 && n.Height < r.Dy() {
+			y0 := r.Min.Y + (r.Dy()-n.Height)/2
+			br = image.Rect(r.Min.X, y0, r.Max.X, y0+n.Height)
+		}
+		fillRect(dst, br, track)
+		strokeRect(dst, br, border)
+		fw := int(math.Round(float64(br.Dx()-2) * ratio))
+		if fw > 0 {
+			fillRect(dst, image.Rect(br.Min.X+1, br.Min.Y+1, br.Min.X+1+fw, br.Max.Y-1), fill)
+		}
+	case "sparkline":
+		series := extractSeries(n.Series, data)
+		if len(series) == 0 {
+			return
+		}
+		minV, maxV := n.Min, n.Max
+		if maxV <= minV {
+			minV, maxV = 0, 100
+			for _, v := range series {
+				if v > maxV {
+					maxV = v
+				}
+			}
+		}
+		col := resolveColor(n.Color, color.RGBA{56, 189, 248, 255}, "", n.Rules, data)
+		if n.TrackColor != "" {
+			if tc, err := ParseColor(n.TrackColor); err == nil {
+				fillRect(dst, inner, tc)
+			}
+		}
+		w, h := inner.Dx(), inner.Dy()
+		if w <= 1 || h <= 1 {
+			return
+		}
+		prevX, prevY := -1, -1
+		for i, v := range series {
+			norm := (v - minV) / (maxV - minV)
+			if norm < 0 {
+				norm = 0
+			}
+			if norm > 1 {
+				norm = 1
+			}
+			x := inner.Min.X
+			if len(series) > 1 {
+				x = inner.Min.X + int(math.Round(float64(i)*float64(w-1)/float64(len(series)-1)))
+			}
+			y := inner.Max.Y - 1 - int(math.Round(norm*float64(h-1)))
+			if prevX >= 0 {
+				drawLine(dst, prevX, prevY, x, y, col)
+			} else {
+				dst.Set(x, y, col)
+			}
+			prevX, prevY = x, y
+		}
+	case "bitmap":
+		if len(n.Rows) == 0 {
+			return
+		}
+		col := resolveColor(n.Color, color.RGBA{255, 255, 255, 255}, "", n.Rules, data)
+		scale := n.Scale
+		if scale < 1 {
+			scale = 1
+		}
+		bh := len(n.Rows) * scale
+		bw := 0
+		for _, row := range n.Rows {
+			if len(row) > bw {
+				bw = len(row)
+			}
+		}
+		bw *= scale
+		ox := inner.Min.X
+		if n.Align == "center" {
+			ox = inner.Min.X + (inner.Dx()-bw)/2
+		} else if n.Align == "end" || n.Align == "right" {
+			ox = inner.Max.X - bw
+		}
+		oy := inner.Min.Y + (inner.Dy()-bh)/2
+		for ry, row := range n.Rows {
+			for rx, ch := range row {
+				if ch != '#' && ch != '1' && ch != 'X' && ch != 'x' {
+					continue
+				}
+				fillRect(dst, image.Rect(ox+rx*scale, oy+ry*scale, ox+(rx+1)*scale, oy+(ry+1)*scale), col)
+			}
+		}
+	case "image":
+		p := evalText(n.Src, data)
+		if p == "" {
+			return
+		}
+		im, err := LoadImageFile(p)
+		if err != nil {
+			return
+		}
+		fitted := FitCover(im, inner.Dx(), inner.Dy())
+		draw.Draw(dst, inner, fitted, image.Point{}, draw.Over)
+	}
+}
+
+func measureNatural(n Node, bf *font.BitmapFont, data map[string]any, vertical bool) int {
+	pt, pr, pb, pl := pad4(n.Padding)
+	if vertical {
+		if n.Height > 0 {
+			return n.Height
+		}
+		switch n.Type {
+		case "text":
+			s := n.Scale
+			if s < 1 {
+				s = 1
+			}
+			return bf.LineHeight(s) + pt + pb
+		case "bar":
+			return 6 + pt + pb
+		case "bitmap":
+			s := n.Scale
+			if s < 1 {
+				s = 1
+			}
+			return len(n.Rows)*s + pt + pb
+		case "column":
+			sum := pt + pb
+			for i, ch := range n.Children {
+				if i > 0 {
+					sum += n.Gap
+				}
+				sum += measureNatural(ch, bf, data, true)
+			}
+			return sum
+		default:
+			return 0
+		}
+	}
+	if n.Width > 0 {
+		return n.Width
+	}
+	switch n.Type {
+	case "text":
+		s := n.Scale
+		if s < 1 {
+			s = 1
+		}
+		return bf.Measure(evalText(n.Text, data), s) + pl + pr
+	case "bitmap":
+		s := n.Scale
+		if s < 1 {
+			s = 1
+		}
+		maxW := 0
+		for _, row := range n.Rows {
+			if len(row) > maxW {
+				maxW = len(row)
+			}
+		}
+		return maxW*s + pl + pr
+	default:
+		return 0
+	}
+}
+
+func layoutLinear(dst *image.RGBA, area image.Rectangle, n Node, data map[string]any, bf *font.BitmapFont, vertical bool) {
+	count := len(n.Children)
+	if count == 0 {
+		return
+	}
+	mainAvail := area.Dx()
+	if vertical {
+		mainAvail = area.Dy()
+	}
+	totalGap := n.Gap * (count - 1)
+	sizes := make([]int, count)
+	fixedSum := 0
+	flexSum := 0
+	for i, ch := range n.Children {
+		if ch.Flex > 0 {
+			flexSum += ch.Flex
+			continue
+		}
+		if (vertical && ch.Height > 0) || (!vertical && ch.Width > 0) {
+			if vertical {
+				sizes[i] = ch.Height
+			} else {
+				sizes[i] = ch.Width
+			}
+			fixedSum += sizes[i]
+		} else if ch.Type == "spacer" {
+			flexSum += 1
+		} else {
+			sz := measureNatural(ch, bf, data, vertical)
+			sizes[i] = sz
+			fixedSum += sz
+		}
+	}
+	rem := mainAvail - totalGap - fixedSum
+	if rem < 0 {
+		rem = 0
+	}
+	if flexSum > 0 {
+		usedFlex := 0
+		lastFlexIdx := -1
+		for i, ch := range n.Children {
+			w := ch.Flex
+			if w <= 0 && ch.Type == "spacer" {
+				w = 1
+			}
+			if w > 0 {
+				sizes[i] = rem * w / flexSum
+				usedFlex += sizes[i]
+				lastFlexIdx = i
+			}
+		}
+		if lastFlexIdx >= 0 {
+			sizes[lastFlexIdx] += rem - usedFlex
+		}
+	}
+	pos := 0
+	if n.Justify == "center" && flexSum == 0 {
+		pos = rem / 2
+	} else if n.Justify == "end" && flexSum == 0 {
+		pos = rem
+	}
+	betweenGap := n.Gap
+	if n.Justify == "between" && flexSum == 0 && count > 1 {
+		betweenGap = n.Gap + rem/(count-1)
+	}
+	for i, ch := range n.Children {
+		var cr image.Rectangle
+		if vertical {
+			y0 := area.Min.Y + pos
+			y1 := y0 + sizes[i]
+			if y1 > area.Max.Y {
+				y1 = area.Max.Y
+			}
+			cr = image.Rect(area.Min.X, y0, area.Max.X, y1)
+		} else {
+			x0 := area.Min.X + pos
+			x1 := x0 + sizes[i]
+			if x1 > area.Max.X {
+				x1 = area.Max.X
+			}
+			cr = image.Rect(x0, area.Min.Y, x1, area.Max.Y)
+		}
+		drawNode(dst, cr, ch, data, bf)
+		pos += sizes[i] + betweenGap
+	}
+}
+
+func evalText(tmpl string, data map[string]any) string {
+	if !strings.Contains(tmpl, "{{") {
+		return tmpl
+	}
+	t, err := template.New("t").Option("missingkey=zero").Parse(tmpl)
+	if err != nil {
+		return tmpl
+	}
+	var b bytes.Buffer
+	if err := t.Execute(&b, data); err != nil {
+		return tmpl
+	}
+	return b.String()
+}
+
+func evalFloat(expr string, data map[string]any) float64 {
+	s := strings.TrimSpace(evalText(expr, data))
+	s = strings.TrimSuffix(s, "%")
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func extractSeries(key string, data map[string]any) []float64 {
+	if key == "" {
+		return nil
+	}
+	raw, ok := data[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch s := raw.(type) {
+	case []float64:
+		return s
+	case []any:
+		out := make([]float64, 0, len(s))
+		for _, item := range s {
+			switch v := item.(type) {
+			case float64:
+				out = append(out, v)
+			case int:
+				out = append(out, float64(v))
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func resolveColor(base string, fallback color.RGBA, valueExpr string, rules []ColorRule, data map[string]any) color.RGBA {
+	col := fallback
+	if base != "" {
+		if c, err := ParseColor(base); err == nil {
+			col = c
+		}
+	}
+	if len(rules) == 0 || valueExpr == "" {
+		return col
+	}
+	v := evalFloat(valueExpr, data)
+	for _, r := range rules {
+		ok := true
+		if r.GTE != nil && v < *r.GTE {
+			ok = false
+		}
+		if r.LTE != nil && v > *r.LTE {
+			ok = false
+		}
+		if ok {
+			if c, err := ParseColor(r.Color); err == nil {
+				col = c
+			}
+		}
+	}
+	return col
+}
+
+// ParseColor parses #RGB, #RRGGBB, or #RRGGBBAA hex strings.
+func ParseColor(s string) (color.RGBA, error) {
+	hx := strings.TrimPrefix(strings.TrimSpace(s), "#")
+	switch len(hx) {
+	case 3:
+		r, err1 := strconv.ParseUint(strings.Repeat(hx[0:1], 2), 16, 8)
+		g, err2 := strconv.ParseUint(strings.Repeat(hx[1:2], 2), 16, 8)
+		b, err3 := strconv.ParseUint(strings.Repeat(hx[2:3], 2), 16, 8)
+		if err1 != nil || err2 != nil || err3 != nil {
+			return color.RGBA{}, fmt.Errorf("invalid hex color %q", s)
+		}
+		return color.RGBA{uint8(r), uint8(g), uint8(b), 255}, nil
+	case 6:
+		v, err := strconv.ParseUint(hx, 16, 32)
+		if err != nil {
+			return color.RGBA{}, fmt.Errorf("invalid hex color %q", s)
+		}
+		return color.RGBA{uint8(v >> 16), uint8(v >> 8), uint8(v), 255}, nil
+	case 8:
+		v, err := strconv.ParseUint(hx, 16, 32)
+		if err != nil {
+			return color.RGBA{}, fmt.Errorf("invalid hex color %q", s)
+		}
+		return color.RGBA{uint8(v >> 24), uint8(v >> 16), uint8(v >> 8), uint8(v)}, nil
+	default:
+		return color.RGBA{}, fmt.Errorf("invalid hex color %q", s)
+	}
+}
+
+func fillRect(dst *image.RGBA, r image.Rectangle, c color.RGBA) {
+	r = r.Intersect(dst.Bounds())
+	if r.Empty() {
+		return
+	}
+	if c.A == 255 {
+		draw.Draw(dst, r, &image.Uniform{c}, image.Point{}, draw.Src)
+	} else {
+		draw.Draw(dst, r, &image.Uniform{c}, image.Point{}, draw.Over)
+	}
+}
+
+func strokeRect(dst *image.RGBA, r image.Rectangle, c color.RGBA) {
+	if r.Dx() <= 0 || r.Dy() <= 0 {
+		return
+	}
+	fillRect(dst, image.Rect(r.Min.X, r.Min.Y, r.Max.X, r.Min.Y+1), c)
+	fillRect(dst, image.Rect(r.Min.X, r.Max.Y-1, r.Max.X, r.Max.Y), c)
+	fillRect(dst, image.Rect(r.Min.X, r.Min.Y, r.Min.X+1, r.Max.Y), c)
+	fillRect(dst, image.Rect(r.Max.X-1, r.Min.Y, r.Max.X, r.Max.Y), c)
+}
+
+func drawLine(dst *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
+	dx := x1 - x0
+	if dx < 0 {
+		dx = -dx
+	}
+	sx := 1
+	if x0 > x1 {
+		sx = -1
+	}
+	dy := y1 - y0
+	if dy > 0 {
+		dy = -dy
+	}
+	sy := 1
+	if y0 > y1 {
+		sy = -1
+	}
+	err := dx + dy
+	for {
+		dst.Set(x0, y0, c)
+		if x0 == x1 && y0 == y1 {
+			break
+		}
+		e2 := 2 * err
+		if e2 >= dy {
+			err += dy
+			x0 += sx
+		}
+		if e2 <= dx {
+			err += dx
+			y0 += sy
+		}
+	}
+}
+
+// LoadImageFile decodes a PNG, JPEG, or GIF image from disk.
+func LoadImageFile(path string) (image.Image, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	im, _, err := image.Decode(f)
+	return im, err
+}
+
+// FitCover scales and center-crops src to fill width x height using nearest-neighbor/bilinear sampling.
+func FitCover(src image.Image, w, h int) *image.RGBA {
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	if src == nil || w <= 0 || h <= 0 {
+		return dst
+	}
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	if sw <= 0 || sh <= 0 {
+		return dst
+	}
+	if sw == w && sh == h {
+		draw.Draw(dst, dst.Bounds(), src, sb.Min, draw.Src)
+		return dst
+	}
+	scaleX := float64(w) / float64(sw)
+	scaleY := float64(h) / float64(sh)
+	scale := scaleX
+	if scaleY > scale {
+		scale = scaleY
+	}
+	cropW := float64(w) / scale
+	cropH := float64(h) / scale
+	offX := (float64(sw) - cropW) / 2
+	offY := (float64(sh) - cropH) / 2
+	for y := 0; y < h; y++ {
+		sy := sb.Min.Y + int(offY+(float64(y)+0.5)/scale)
+		if sy < sb.Min.Y {
+			sy = sb.Min.Y
+		}
+		if sy >= sb.Max.Y {
+			sy = sb.Max.Y - 1
+		}
+		for x := 0; x < w; x++ {
+			sx := sb.Min.X + int(offX+(float64(x)+0.5)/scale)
+			if sx < sb.Min.X {
+				sx = sb.Min.X
+			}
+			if sx >= sb.Max.X {
+				sx = sb.Max.X - 1
+			}
+			dst.Set(x, y, src.At(sx, sy))
+		}
+	}
+	return dst
+}

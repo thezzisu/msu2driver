@@ -1,0 +1,49 @@
+name: compact-clock
+description: Minimal clock with CPU sparkline and host summary
+width: 160
+height: 80
+rotate: 0
+background: "#05070c"
+root:
+  type: column
+  padding: [4, 6]
+  gap: 3
+  children:
+    - type: row
+      height: 24
+      justify: between
+      children:
+        - type: text
+          text: "{{.TimeHM}}"
+          color: "#f8fafc"
+          scale: 2
+        - type: column
+          width: 48
+          justify: center
+          children:
+            - type: text
+              text: "{{.Date}}"
+              color: "#7dd3fc"
+              align: end
+            - type: text
+              text: "{{.Host}}"
+              color: "#64748b"
+              align: end
+    - type: sparkline
+      flex: 1
+      series: CPUHistory
+      color: "#50dc8c"
+      track_color: "#0f172a"
+      min: 0
+      max: 100
+    - type: row
+      height: 11
+      justify: between
+      children:
+        - type: text
+          text: 'CPU {{printf "%.0f%%" .CPU}}  RAM {{printf "%.0f%%" .RAM}}'
+          color: "#94a3b8"
+        - type: text
+          text: "●"
+          color: "#50dc8c"
+          align: end

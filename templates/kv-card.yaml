@@ -1,0 +1,41 @@
+name: kv-card
+description: Generic status card for external apps (e.g. canvas) pushed via JSON data
+width: 160
+height: 80
+rotate: 0
+background: "#0a0e16"
+root:
+  type: column
+  children:
+    - type: row
+      height: 15
+      padding: [0, 4]
+      background: "#1b2842"
+      justify: between
+      children:
+        - type: text
+          text: "{{.Title}}"
+          color: "#7dd3fc"
+        - type: text
+          text: "{{.Badge}}"
+          color: "#fde68a"
+          align: end
+    - type: column
+      flex: 1
+      padding: [4, 5]
+      gap: 3
+      children:
+        - type: text
+          text: "{{.Line1}}"
+          color: "#f1f5f9"
+        - type: text
+          text: "{{.Line2}}"
+          color: "#93c5fd"
+        - type: text
+          text: "{{.Line3}}"
+          color: "#cbd5e1"
+        - type: spacer
+        - type: bar
+          height: 7
+          value: "{{.Progress}}"
+          color: "#38bdf8"

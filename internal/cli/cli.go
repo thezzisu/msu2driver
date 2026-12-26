@@ -1,0 +1,947 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/draw"
+	"image/gif"
+	"image/png"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/thezzisu/msu2driver/internal/config"
+	"github.com/thezzisu/msu2driver/internal/doctor"
+	"github.com/thezzisu/msu2driver/internal/font"
+	"github.com/thezzisu/msu2driver/internal/layout"
+	"github.com/thezzisu/msu2driver/internal/msn"
+	"github.com/thezzisu/msu2driver/internal/selfupdate"
+	"github.com/thezzisu/msu2driver/internal/serialdev"
+	"github.com/thezzisu/msu2driver/internal/skills"
+	"github.com/thezzisu/msu2driver/internal/state"
+	"github.com/thezzisu/msu2driver/internal/sysmon"
+	"github.com/thezzisu/msu2driver/internal/templates"
+)
+
+type rootOpts struct {
+	port        string
+	baudRate    int
+	jsonOut     bool
+	rotate      int
+	rotateSet   bool
+	hwDir       int
+	hwDirSet    bool
+	compress    bool
+	versionName string
+}
+
+// Execute builds and runs the msu2driver CLI.
+func Execute(version string) error {
+	opts := &rootOpts{
+		baudRate:    115200,
+		compress:    true,
+		versionName: version,
+	}
+	cfg, _ := config.Load()
+	if cfg.BaudRate > 0 {
+		opts.baudRate = cfg.BaudRate
+	}
+
+	root := &cobra.Command{
+		Use:           "msu2driver",
+		Short:         "Cross-platform CLI driver for MSU2_MINI (160x80) USB displays",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Version:       version,
+	}
+	root.PersistentFlags().StringVar(&opts.port, "port", "", "Serial device path (auto-detected if omitted)")
+	root.PersistentFlags().IntVar(&opts.baudRate, "baud", opts.baudRate, "Serial baud rate")
+	root.PersistentFlags().BoolVar(&opts.jsonOut, "json", os.Getenv("MSU2_JSON") == "1", "Emit structured JSON output")
+	root.PersistentFlags().IntVar(&opts.rotate, "rotate", cfg.Rotate, "Software rotation degrees (0, 90, 180, 270)")
+	root.PersistentFlags().IntVar(&opts.hwDir, "hw-dir", 0, "Hardware LCD_State direction (0..7)")
+	root.PersistentFlags().BoolVar(&opts.compress, "compress", true, "Use MSN 4-byte page compression")
+	root.PersistentPreRun = func(cmd *cobra.Command, args []string) {
+		opts.rotateSet = cmd.Flags().Changed("rotate")
+		opts.hwDirSet = cmd.Flags().Changed("hw-dir")
+		if opts.port == "" && cfg.Port != "" {
+			opts.port = cfg.Port
+		}
+		if !opts.hwDirSet && cfg.HWDirection != nil {
+			opts.hwDir = *cfg.HWDirection
+			opts.hwDirSet = true
+		}
+	}
+
+	root.AddCommand(
+		newRunCmd(opts, cfg),
+		newPushCmd(opts),
+		newRenderCmd(opts),
+		newStateCmd(opts),
+		newTemplatesCmd(opts),
+		newSkillsCmd(opts),
+		newDoctorCmd(opts),
+		newDebugCmd(opts),
+		newUpdateCmd(opts),
+	)
+	return root.Execute()
+}
+
+func (o *rootOpts) rotatePtr() *int {
+	if !o.rotateSet {
+		return nil
+	}
+	v := o.rotate
+	return &v
+}
+
+func emitJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func openDevice(o *rootOpts) (*msn.Client, error) {
+	port, err := serialdev.ResolvePort(o.port)
+	if err != nil {
+		return nil, err
+	}
+	dev, err := msn.Open(port, o.baudRate)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dev.Handshake(1500 * time.Millisecond); err != nil {
+		_ = dev.Close()
+		return nil, err
+	}
+	if o.hwDirSet {
+		if err := dev.SetDirection(byte(o.hwDir)); err != nil {
+			_ = dev.Close()
+			return nil, err
+		}
+	}
+	return dev, nil
+}
+
+func parseDataJSON(raw string, path string) (map[string]any, error) {
+	out := map[string]any{}
+	if path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+	}
+	if raw != "" {
+		extra := map[string]any{}
+		if err := json.Unmarshal([]byte(raw), &extra); err != nil {
+			return nil, fmt.Errorf("parse --data json: %w", err)
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+func newRunCmd(opts *rootOpts, cfg config.Config) *cobra.Command {
+	var tmplName string
+	var interval time.Duration
+	var once bool
+	var dataJSON string
+	var dataFile string
+
+	cmd := &cobra.Command{
+		Use:   "run",
+		Short: "Render a template continuously while watching daemonless state slots",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			lockPath, err := config.LockPath()
+			if err != nil {
+				return err
+			}
+			lock, err := state.AcquireLock(lockPath)
+			if err != nil {
+				return err
+			}
+			defer lock.Release()
+
+			dev, err := openDevice(opts)
+			if err != nil {
+				return err
+			}
+			defer dev.Close()
+
+			bf, err := font.Default()
+			if err != nil {
+				return err
+			}
+			collector := sysmon.New(40)
+			slotsDir, _ := config.SlotsDir()
+			extraBase, err := parseDataJSON(dataJSON, dataFile)
+			if err != nil {
+				return err
+			}
+
+			sigCh := make(chan os.Signal, 1)
+			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+			defer signal.Stop(sigCh)
+
+			renderOnce := func() (int, time.Duration, string, error) {
+				metrics := collector.Snapshot()
+				for k, v := range extraBase {
+					metrics[k] = v
+				}
+				activeTmpl := tmplName
+				rotOverride := opts.rotatePtr()
+
+				if slotsDir != "" {
+					if slot, _ := state.Active(slotsDir); slot != nil {
+						if slot.ImagePath != "" {
+							im, err := layout.LoadImageFile(slot.ImagePath)
+							if err == nil {
+								deg := opts.rotate
+								if slot.Rotate != nil {
+									deg = *slot.Rotate
+								}
+								rot := msn.RotateImage(im, deg)
+								fit := layout.FitCover(rot, msn.PanelWidth, msn.PanelHeight)
+								n, dt, err := dev.WriteImage(fit, opts.compress)
+								return n, dt, "slot:" + slot.Name + ":image", err
+							}
+						}
+						if slot.Template != "" {
+							activeTmpl = slot.Template
+						}
+						if slot.Rotate != nil && !opts.rotateSet {
+							rotOverride = slot.Rotate
+						}
+						for k, v := range slot.Data {
+							metrics[k] = v
+						}
+					}
+				}
+
+				t, err := templates.Load(activeTmpl)
+				if err != nil {
+					return 0, 0, activeTmpl, err
+				}
+				img, err := t.Render(metrics, bf, rotOverride, true)
+				if err != nil {
+					return 0, 0, activeTmpl, err
+				}
+				n, dt, err := dev.WriteImage(img, opts.compress)
+				return n, dt, activeTmpl, err
+			}
+
+			if once {
+				time.Sleep(150 * time.Millisecond)
+				n, dt, src, err := renderOnce()
+				if err != nil {
+					return err
+				}
+				if opts.jsonOut {
+					return emitJSON(map[string]any{"source": src, "bytes": n, "duration_ms": dt.Milliseconds()})
+				}
+				fmt.Printf("sent %s (%dB in %s)\n", src, n, dt.Round(time.Millisecond))
+				return nil
+			}
+
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			// First immediate frame after brief CPU prime.
+			time.Sleep(150 * time.Millisecond)
+			if n, dt, src, err := renderOnce(); err == nil && !opts.jsonOut {
+				fmt.Printf("running on %s (first frame %s: %dB in %s)\n", dev.Port(), src, n, dt.Round(time.Millisecond))
+			} else if err != nil {
+				return err
+			}
+
+			for {
+				select {
+				case <-sigCh:
+					return nil
+				case <-ticker.C:
+					if _, _, _, err := renderOnce(); err != nil {
+						return err
+					}
+				}
+			}
+		},
+	}
+	cmd.Flags().StringVarP(&tmplName, "template", "t", cfg.Template, "Template name or YAML path")
+	cmd.Flags().DurationVar(&interval, "interval", cfg.ParseInterval(), "Refresh interval")
+	cmd.Flags().BoolVar(&once, "once", false, "Render and send a single frame then exit")
+	cmd.Flags().StringVar(&dataJSON, "data", "", "Extra JSON data merged into template context")
+	cmd.Flags().StringVar(&dataFile, "data-file", "", "JSON file merged into template context")
+	return cmd
+}
+
+func newPushCmd(opts *rootOpts) *cobra.Command {
+	var imagePath string
+	var gifPath string
+	var tmplName string
+	var dataJSON string
+	var dataFile string
+	var loop bool
+	var slotName string
+	var ttl time.Duration
+	var priority int
+
+	cmd := &cobra.Command{
+		Use:   "push",
+		Short: "Push an image, GIF animation, or rendered template to the screen (daemonless-safe)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if slotName != "" && gifPath == "" {
+				// Daemonless slot update: write atomically, then push directly if no runner holds the lock.
+				slotsDir, err := config.SlotsDir()
+				if err != nil {
+					return err
+				}
+				data, err := parseDataJSON(dataJSON, dataFile)
+				if err != nil {
+					return err
+				}
+				var exp *time.Time
+				if ttl > 0 {
+					t := time.Now().UTC().Add(ttl)
+					exp = &t
+				}
+				absImg := imagePath
+				if absImg != "" {
+					if a, err := filepath.Abs(absImg); err == nil {
+						absImg = a
+					}
+				}
+				slot := state.Slot{
+					Name:      slotName,
+					Priority:  priority,
+					Template:  tmplName,
+					ImagePath: absImg,
+					Rotate:    opts.rotatePtr(),
+					Data:      data,
+					ExpiresAt: exp,
+				}
+				if err := state.Put(slotsDir, slot); err != nil {
+					return err
+				}
+				lockPath, _ := config.LockPath()
+				if lock, err := state.TryAcquireLock(lockPath); err == nil && lock != nil {
+					defer lock.Release()
+					if err := pushImmediate(opts, imagePath, tmplName, data); err != nil {
+						return err
+					}
+				}
+				if opts.jsonOut {
+					return emitJSON(slot)
+				}
+				fmt.Printf("updated slot %q\n", slotName)
+				return nil
+			}
+
+			lockPath, err := config.LockPath()
+			if err != nil {
+				return err
+			}
+			lock, err := state.AcquireLock(lockPath)
+			if err != nil {
+				return err
+			}
+			defer lock.Release()
+
+			if gifPath != "" {
+				return pushGIF(opts, gifPath, loop)
+			}
+			data, err := parseDataJSON(dataJSON, dataFile)
+			if err != nil {
+				return err
+			}
+			return pushImmediate(opts, imagePath, tmplName, data)
+		},
+	}
+	cmd.Flags().StringVar(&imagePath, "image", "", "PNG/JPG/GIF image path")
+	cmd.Flags().StringVar(&gifPath, "gif", "", "Animated GIF path to stream frame-by-frame")
+	cmd.Flags().StringVarP(&tmplName, "template", "t", "", "Template name or YAML path")
+	cmd.Flags().StringVar(&dataJSON, "data", "", "JSON object string for template rendering")
+	cmd.Flags().StringVar(&dataFile, "data-file", "", "JSON file path for template rendering")
+	cmd.Flags().BoolVar(&loop, "loop", false, "Loop animated GIF until Ctrl+C")
+	cmd.Flags().StringVar(&slotName, "slot", "", "Write through daemonless slot mailbox instead of waiting for lock")
+	cmd.Flags().DurationVar(&ttl, "ttl", 0, "Slot expiration TTL (e.g. 30s, 5m)")
+	cmd.Flags().IntVar(&priority, "priority", 10, "Slot priority when multiple slots are active")
+	return cmd
+}
+
+func pushImmediate(opts *rootOpts, imagePath, tmplName string, data map[string]any) error {
+	var img image.Image
+	if imagePath != "" {
+		im, err := layout.LoadImageFile(imagePath)
+		if err != nil {
+			return err
+		}
+		rot := msn.RotateImage(im, opts.rotate)
+		img = layout.FitCover(rot, msn.PanelWidth, msn.PanelHeight)
+	} else if tmplName != "" {
+		t, err := templates.Load(tmplName)
+		if err != nil {
+			return err
+		}
+		collector := sysmon.New(10)
+		m := collector.Snapshot()
+		for k, v := range data {
+			m[k] = v
+		}
+		img, err = t.Render(m, nil, opts.rotatePtr(), true)
+		if err != nil {
+			return err
+		}
+	} else {
+		return fmt.Errorf("specify --image, --gif, or --template")
+	}
+	dev, err := openDevice(opts)
+	if err != nil {
+		return err
+	}
+	defer dev.Close()
+	n, dt, err := dev.WriteImage(img, opts.compress)
+	if err != nil {
+		return err
+	}
+	if opts.jsonOut {
+		return emitJSON(map[string]any{"port": dev.Port(), "bytes": n, "duration_ms": dt.Milliseconds()})
+	}
+	fmt.Printf("sent %dB to %s in %s\n", n, dev.Port(), dt.Round(time.Millisecond))
+	return nil
+}
+
+func pushGIF(opts *rootOpts, path string, loop bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	g, err := gif.DecodeAll(f)
+	if err != nil {
+		return err
+	}
+	if len(g.Image) == 0 {
+		return fmt.Errorf("gif has no frames")
+	}
+	// Composite frames properly.
+	bounds := image.Rect(0, 0, g.Config.Width, g.Config.Height)
+	canvas := image.NewRGBA(bounds)
+	frames := make([]image.Image, 0, len(g.Image))
+	delays := make([]time.Duration, 0, len(g.Image))
+	for i, src := range g.Image {
+		draw.Draw(canvas, src.Bounds(), src, src.Bounds().Min, draw.Over)
+		snap := image.NewRGBA(bounds)
+		draw.Draw(snap, bounds, canvas, image.Point{}, draw.Src)
+		rot := msn.RotateImage(snap, opts.rotate)
+		frames = append(frames, layout.FitCover(rot, msn.PanelWidth, msn.PanelHeight))
+		d := 100 * time.Millisecond
+		if i < len(g.Delay) && g.Delay[i] > 0 {
+			d = time.Duration(g.Delay[i]) * 10 * time.Millisecond
+		}
+		delays = append(delays, d)
+	}
+
+	dev, err := openDevice(opts)
+	if err != nil {
+		return err
+	}
+	defer dev.Close()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	for {
+		for i, fr := range frames {
+			select {
+			case <-sigCh:
+				return nil
+			default:
+			}
+			_, dt, err := dev.WriteImage(fr, opts.compress)
+			if err != nil {
+				return err
+			}
+			if rem := delays[i] - dt; rem > 0 {
+				time.Sleep(rem)
+			}
+		}
+		if !loop {
+			return nil
+		}
+	}
+}
+
+func newRenderCmd(opts *rootOpts) *cobra.Command {
+	var tmplName string
+	var outPath string
+	var dataJSON string
+	var dataFile string
+	var applyRotate bool
+
+	cmd := &cobra.Command{
+		Use:   "render",
+		Short: "Render a template offline to a PNG file for previewing",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			t, err := templates.Load(tmplName)
+			if err != nil {
+				return err
+			}
+			collector := sysmon.New(24)
+			time.Sleep(120 * time.Millisecond)
+			data := collector.Snapshot()
+			extra, err := parseDataJSON(dataJSON, dataFile)
+			if err != nil {
+				return err
+			}
+			for k, v := range extra {
+				data[k] = v
+			}
+			img, err := t.Render(data, nil, opts.rotatePtr(), applyRotate)
+			if err != nil {
+				return err
+			}
+			f, err := os.Create(outPath)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if err := png.Encode(f, img); err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(map[string]any{"output": outPath, "width": img.Bounds().Dx(), "height": img.Bounds().Dy()})
+			}
+			fmt.Printf("rendered %s (%dx%d)\n", outPath, img.Bounds().Dx(), img.Bounds().Dy())
+			return nil
+		},
+	}
+	cmd.Flags().StringVarP(&tmplName, "template", "t", "sys-bars", "Template name or YAML path")
+	cmd.Flags().StringVarP(&outPath, "out", "o", "preview.png", "Output PNG path")
+	cmd.Flags().StringVar(&dataJSON, "data", "", "JSON object string merged into data")
+	cmd.Flags().StringVar(&dataFile, "data-file", "", "JSON file path merged into data")
+	cmd.Flags().BoolVar(&applyRotate, "apply-rotate", false, "Apply panel rotation (outputs 160x80)")
+	return cmd
+}
+
+func newStateCmd(opts *rootOpts) *cobra.Command {
+	stateCmd := &cobra.Command{
+		Use:   "state",
+		Short: "Manage daemonless display slots (for agents and external scripts)",
+	}
+	var tmplName, imagePath, dataJSON, dataFile string
+	var ttl time.Duration
+	var priority int
+
+	setCmd := &cobra.Command{
+		Use:   "set <slot>",
+		Short: "Set or update a display slot atomically",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir, err := config.SlotsDir()
+			if err != nil {
+				return err
+			}
+			data, err := parseDataJSON(dataJSON, dataFile)
+			if err != nil {
+				return err
+			}
+			var exp *time.Time
+			if ttl > 0 {
+				t := time.Now().UTC().Add(ttl)
+				exp = &t
+			}
+			absImg := imagePath
+			if absImg != "" {
+				if a, err := filepath.Abs(absImg); err == nil {
+					absImg = a
+				}
+			}
+			s := state.Slot{
+				Name:      args[0],
+				Priority:  priority,
+				Template:  tmplName,
+				ImagePath: absImg,
+				Rotate:    opts.rotatePtr(),
+				Data:      data,
+				ExpiresAt: exp,
+			}
+			if err := state.Put(dir, s); err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(s)
+			}
+			fmt.Printf("slot %q saved\n", s.Name)
+			return nil
+		},
+	}
+	setCmd.Flags().StringVarP(&tmplName, "template", "t", "", "Template name or path")
+	setCmd.Flags().StringVar(&imagePath, "image", "", "Image path to show for this slot")
+	setCmd.Flags().StringVar(&dataJSON, "data", "", "JSON object string")
+	setCmd.Flags().StringVar(&dataFile, "data-file", "", "JSON file path")
+	setCmd.Flags().DurationVar(&ttl, "ttl", 0, "Slot TTL (e.g. 30s, 5m)")
+	setCmd.Flags().IntVar(&priority, "priority", 10, "Slot priority")
+
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List active daemonless slots",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir, err := config.SlotsDir()
+			if err != nil {
+				return err
+			}
+			slots, err := state.List(dir, false)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(slots)
+			}
+			if len(slots) == 0 {
+				fmt.Println("no active slots")
+				return nil
+			}
+			for _, s := range slots {
+				exp := "never"
+				if s.ExpiresAt != nil {
+					exp = time.Until(*s.ExpiresAt).Round(time.Second).String()
+				}
+				fmt.Printf("  %-14s pri=%-3d tmpl=%-14s ttl=%s\n", s.Name, s.Priority, s.Template, exp)
+			}
+			return nil
+		},
+	}
+
+	clearCmd := &cobra.Command{
+		Use:   "clear <slot>",
+		Short: "Remove a slot",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir, err := config.SlotsDir()
+			if err != nil {
+				return err
+			}
+			if err := state.Delete(dir, args[0]); err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(map[string]any{"cleared": args[0]})
+			}
+			fmt.Printf("slot %q cleared\n", args[0])
+			return nil
+		},
+	}
+
+	stateCmd.AddCommand(setCmd, listCmd, clearCmd)
+	return stateCmd
+}
+
+func newTemplatesCmd(opts *rootOpts) *cobra.Command {
+	tc := &cobra.Command{
+		Use:   "templates",
+		Short: "List, inspect, export, and validate layout templates",
+	}
+	tc.AddCommand(&cobra.Command{
+		Use:   "list",
+		Short: "List built-in and user templates",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			list, err := templates.List()
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(list)
+			}
+			for _, t := range list {
+				fmt.Printf("  %-16s %-7s %dx%d  %s\n", t.Name, t.Source, t.Width, t.Height, t.Description)
+			}
+			return nil
+		},
+	})
+	tc.AddCommand(&cobra.Command{
+		Use:   "show <name-or-path>",
+		Short: "Print template YAML source",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			raw, _, err := templates.LoadRaw(args[0])
+			if err != nil {
+				return err
+			}
+			fmt.Print(string(raw))
+			return nil
+		},
+	})
+	tc.AddCommand(&cobra.Command{
+		Use:   "validate <name-or-path>",
+		Short: "Validate template YAML syntax and widget schema",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			t, err := templates.Load(args[0])
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(map[string]any{"valid": true, "name": t.Name, "width": t.Width, "height": t.Height})
+			}
+			fmt.Printf("valid: %s (%dx%d)\n", t.Name, t.Width, t.Height)
+			return nil
+		},
+	})
+	var force bool
+	exp := &cobra.Command{
+		Use:   "export <name>",
+		Short: "Export a built-in template to your config directory for customization",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dst, err := templates.Export(args[0], force)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(map[string]any{"exported": dst})
+			}
+			fmt.Printf("exported to %s\n", dst)
+			return nil
+		},
+	}
+	exp.Flags().BoolVar(&force, "force", false, "Overwrite existing file")
+	tc.AddCommand(exp)
+	return tc
+}
+
+func newSkillsCmd(opts *rootOpts) *cobra.Command {
+	sc := &cobra.Command{
+		Use:   "skills",
+		Short: "List or read bundled AI agent skills",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			list, err := skills.List()
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(list)
+			}
+			for _, s := range list {
+				fmt.Printf("  %-12s %s\n", s.Name, s.Description)
+			}
+			return nil
+		},
+	}
+	sc.AddCommand(&cobra.Command{
+		Use:   "read <name>",
+		Short: "Print SKILL.md for a bundled skill",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			txt, err := skills.Read(args[0])
+			if err != nil {
+				return err
+			}
+			fmt.Print(txt)
+			return nil
+		},
+	})
+	return sc
+}
+
+func newDoctorCmd(opts *rootOpts) *cobra.Command {
+	var noProbe bool
+	cmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "Diagnose USB detection, permissions, font, and device handshake",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rep := doctor.Run(opts.port, opts.baudRate, !noProbe)
+			if opts.jsonOut {
+				return emitJSON(rep)
+			}
+			fmt.Printf("Platform: %s/%s\n", rep.OS, rep.Arch)
+			for _, c := range rep.Checks {
+				sym := "✓"
+				if c.Status == "warn" {
+					sym = "⚠"
+				} else if c.Status == "fail" {
+					sym = "✗"
+				}
+				fmt.Printf("  %s %-15s %s\n", sym, c.Name, c.Detail)
+				if c.Hint != "" {
+					fmt.Printf("    hint: %s\n", c.Hint)
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&noProbe, "no-probe", false, "Skip opening serial port for MSN handshake")
+	return cmd
+}
+
+func newDebugCmd(opts *rootOpts) *cobra.Command {
+	dbg := &cobra.Command{
+		Use:   "debug",
+		Short: "Low-level hardware debugging commands",
+	}
+	dbg.AddCommand(&cobra.Command{
+		Use:   "probe",
+		Short: "Handshake, read SFR table, and read touch ADC",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dev, err := openDevice(opts)
+			if err != nil {
+				return err
+			}
+			defer dev.Close()
+			entries, err := dev.ReadSFRTable(0x0100, 256)
+			if err != nil {
+				return err
+			}
+			sfrMap := map[string]any{}
+			for _, e := range entries {
+				v, _ := dev.ReadSFRValue(e)
+				sfrMap[e.Name] = v
+			}
+			adc, _ := dev.ReadADC(9)
+			out := map[string]any{
+				"port":        dev.Port(),
+				"msn_version": dev.Version,
+				"sfr":         sfrMap,
+				"touch_adc":   adc,
+			}
+			if opts.jsonOut {
+				return emitJSON(out)
+			}
+			fmt.Printf("Port: %s (MSN version=%d)\n", dev.Port(), dev.Version)
+			for k, v := range sfrMap {
+				fmt.Printf("  %s: %v\n", k, v)
+			}
+			fmt.Printf("  touch_adc(ch9): %d\n", adc)
+			return nil
+		},
+	})
+	dbg.AddCommand(&cobra.Command{
+		Use:   "fill <hex-color>",
+		Short: "Fill entire panel with a solid RGB color (e.g. ff0000)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := layout.ParseColor(args[0])
+			if err != nil {
+				return err
+			}
+			c565 := msn.RGBTo565(c.R, c.G, c.B)
+			dev, err := openDevice(opts)
+			if err != nil {
+				return err
+			}
+			defer dev.Close()
+			if err := dev.FillColor(0, 0, msn.PanelWidth, msn.PanelHeight, c565); err != nil {
+				return err
+			}
+			fmt.Printf("filled #%02x%02x%02x (0x%04x)\n", c.R, c.G, c.B, c565)
+			return nil
+		},
+	})
+	dbg.AddCommand(&cobra.Command{
+		Use:   "adc [channel]",
+		Short: "Read raw ADC channel (default 9 = touch button)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ch := byte(9)
+			if len(args) == 1 {
+				v, err := strconv.Atoi(args[0])
+				if err != nil || v < 0 || v > 255 {
+					return fmt.Errorf("invalid channel %q", args[0])
+				}
+				ch = byte(v)
+			}
+			dev, err := openDevice(opts)
+			if err != nil {
+				return err
+			}
+			defer dev.Close()
+			val, err := dev.ReadADC(ch)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(map[string]any{"channel": ch, "value": val})
+			}
+			fmt.Printf("adc[%d] = %d\n", ch, val)
+			return nil
+		},
+	})
+	dbg.AddCommand(&cobra.Command{
+		Use:   "hw-rotate <0..7>",
+		Short: "Set hardware LCD_State orientation register directly",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			v, err := strconv.Atoi(args[0])
+			if err != nil || v < 0 || v > 7 {
+				return fmt.Errorf("direction must be 0..7")
+			}
+			dev, err := openDevice(opts)
+			if err != nil {
+				return err
+			}
+			defer dev.Close()
+			if err := dev.SetDirection(byte(v)); err != nil {
+				return err
+			}
+			fmt.Printf("hardware direction set to %d\n", v)
+			return nil
+		},
+	})
+	dbg.AddCommand(&cobra.Command{
+		Use:   "devices",
+		Short: "List detected serial candidate devices",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			devs, err := serialdev.Discover()
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(devs)
+			}
+			for _, d := range devs {
+				mark := " "
+				if d.MatchExact {
+					mark = "*"
+				}
+				fmt.Printf("%s %-16s %04x:%04x %s %s\n", mark, d.Port, d.VID, d.PID, d.Product, d.Serial)
+			}
+			return nil
+		},
+	})
+	return dbg
+}
+
+func newUpdateCmd(opts *rootOpts) *cobra.Command {
+	var checkOnly bool
+	cmd := &cobra.Command{
+		Use:   "update",
+		Short: "Update msu2driver in place from GitHub Releases",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			tag, updated, err := selfupdate.Update(opts.versionName, checkOnly)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				return emitJSON(map[string]any{"current": opts.versionName, "latest": tag, "update_available_or_applied": updated, "check_only": checkOnly})
+			}
+			if !updated {
+				fmt.Printf("already up to date (%s)\n", tag)
+			} else if checkOnly {
+				fmt.Printf("update available: %s -> %s\n", strings.TrimPrefix(opts.versionName, "v"), tag)
+			} else {
+				fmt.Printf("updated to %s\n", tag)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&checkOnly, "check", false, "Only check whether a newer release exists")
+	return cmd
+}

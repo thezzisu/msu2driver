@@ -1,0 +1,100 @@
+name: sys-portrait
+description: Portrait 80x160 vertical status monitor (rotate 90 deg onto physical panel)
+width: 80
+height: 160
+rotate: 90
+background: "#0a0e16"
+root:
+  type: column
+  padding: [3, 3]
+  gap: 3
+  children:
+    - type: row
+      height: 14
+      background: "#162236"
+      padding: [0, 3]
+      justify: between
+      children:
+        - type: text
+          text: "{{.Host}}"
+          color: "#82dcff"
+        - type: text
+          text: "●"
+          color: "#50dc8c"
+          align: end
+    - type: text
+      height: 22
+      text: "{{.TimeHM}}"
+      color: "#f8fafc"
+      scale: 2
+      align: center
+    - type: text
+      height: 11
+      text: "{{.Date}} L{{printf \"%.1f\" .Load1}}"
+      color: "#7896b4"
+      align: center
+    - type: column
+      background: "#111a28"
+      border: "#25364f"
+      padding: [3, 4]
+      gap: 3
+      children:
+        - type: row
+          height: 11
+          justify: between
+          children:
+            - type: text
+              text: "CPU"
+              color: "#50dc8c"
+            - type: text
+              text: '{{printf "%.0f%%" .CPU}}'
+              color: "#e2e8f0"
+              align: end
+        - type: bar
+          height: 6
+          value: "{{.CPU}}"
+          color: "#50dc8c"
+        - type: row
+          height: 11
+          justify: between
+          children:
+            - type: text
+              text: "RAM"
+              color: "#55afff"
+            - type: text
+              text: '{{printf "%.0f%%" .RAM}}'
+              color: "#e2e8f0"
+              align: end
+        - type: bar
+          height: 6
+          value: "{{.RAM}}"
+          color: "#55afff"
+        - type: row
+          height: 11
+          justify: between
+          children:
+            - type: text
+              text: "DSK"
+              color: "#b48cff"
+            - type: text
+              text: '{{printf "%.0f%%" .Disk}}'
+              color: "#e2e8f0"
+              align: end
+        - type: bar
+          height: 6
+          value: "{{.Disk}}"
+          color: "#b48cff"
+    - type: sparkline
+      flex: 1
+      background: "#111a28"
+      border: "#25364f"
+      padding: [2, 2]
+      series: CPUHistory
+      color: "#38bdf8"
+      min: 0
+      max: 100
+    - type: text
+      height: 11
+      text: "↓{{.NetDown}} ↑{{.NetUp}}"
+      color: "#94a3b8"
+      align: center

@@ -121,17 +121,13 @@ func (c *Client) Handshake(timeout time.Duration) (int, error) {
 					d1, d2 := buf[i+4], buf[i+5]
 					if d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9' {
 						ver := int(d1-'0')*10 + int(d2-'0')
-						ack, err := c.cmdAck([]byte{0, 'M', 'S', 'N', 'C', 'N'}, time.Second, 6)
-						if err != nil {
-							return 0, fmt.Errorf("send MSNCN: %w", err)
+						if err := c.sendMSNCNAndWait(time.Second); err != nil {
+							return 0, err
 						}
-						if len(ack) >= 6 && bytes.Equal(ack[len(ack)-6:], []byte{0, 'M', 'S', 'N', 'C', 'N'}) {
-							c.Version = ver
-							_ = c.port.ResetInputBuffer()
-							_ = c.port.ResetOutputBuffer()
-							return ver, nil
-						}
-						return 0, fmt.Errorf("MSNCN echo mismatch: %x", ack)
+						c.Version = ver
+						_ = c.port.ResetInputBuffer()
+						_ = c.port.ResetOutputBuffer()
+						return ver, nil
 					}
 				}
 			}
@@ -140,14 +136,40 @@ func (c *Client) Handshake(timeout time.Duration) (int, error) {
 		}
 	}
 	// Fallback: already connected state.
-	ack, err := c.cmdAck([]byte{0, 'M', 'S', 'N', 'C', 'N'}, time.Second, 6)
-	if err == nil && len(ack) >= 6 && bytes.Equal(ack[len(ack)-6:], []byte{0, 'M', 'S', 'N', 'C', 'N'}) {
+	if err := c.sendMSNCNAndWait(time.Second); err == nil {
 		c.Version = -1
 		_ = c.port.ResetInputBuffer()
 		_ = c.port.ResetOutputBuffer()
 		return -1, nil
 	}
-	return 0, fmt.Errorf("no MSN beacon or MSNCN ack on %s (saw %x, ack %x)", c.portName, buf, ack)
+	return 0, fmt.Errorf("no MSN beacon or MSNCN ack on %s (saw %x)", c.portName, buf)
+}
+
+func (c *Client) sendMSNCNAndWait(timeout time.Duration) error {
+	want := []byte{0, 'M', 'S', 'N', 'C', 'N'}
+	_ = c.port.ResetInputBuffer()
+	if _, err := c.port.Write(want); err != nil {
+		return fmt.Errorf("send MSNCN: %w", err)
+	}
+	deadline := time.Now().Add(timeout)
+	var acc []byte
+	tmp := make([]byte, 128)
+	for time.Now().Before(deadline) {
+		n, err := c.port.Read(tmp)
+		if n > 0 {
+			acc = append(acc, tmp[:n]...)
+			if bytes.Contains(acc, want) {
+				return nil
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("read MSNCN echo: %w", err)
+		}
+		if n == 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	return fmt.Errorf("MSNCN echo mismatch: %x", acc)
 }
 
 // ReadMU8 reads an 8-bit SFR value from a 16-bit address.

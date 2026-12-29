@@ -431,10 +431,17 @@ func newRunCmd(opts *rootOpts, cfg config.Config, cfgErr error) *cobra.Command {
 			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 			defer signal.Stop(sigCh)
 
+			const sceneSlideDur = 550 * time.Millisecond
 			var lastFrame []byte
+			var lastSceneKey string
+			var prevSceneImg *image.RGBA
+			var slideFromImg *image.RGBA
+			var slideStart time.Time
+
 			renderOnce := func(force bool) (int, time.Duration, string, error) {
 				now := time.Now()
 				metrics := collector.Snapshot()
+				metrics["NowMs"] = now.UnixMilli()
 				for k, v := range extraBase {
 					metrics[k] = v
 				}
@@ -527,11 +534,50 @@ func newRunCmd(opts *rootOpts, cfg config.Config, cfgErr error) *cobra.Command {
 				if err != nil {
 					return 0, 0, activeTmpl, err
 				}
-				img, err := t.Render(metrics, bf, rotOverride, true)
+
+				sceneKey := activeTmpl + "|" + curTheme.Name + "|" + curChar
+				if lastSceneKey != "" && sceneKey != lastSceneKey && prevSceneImg != nil {
+					slideFromImg = prevSceneImg
+					slideStart = now
+				}
+				lastSceneKey = sceneKey
+
+				savedAlert := metrics["Alert"]
+				inSlide := slideFromImg != nil && now.Sub(slideStart) < sceneSlideDur
+				if inSlide {
+					metrics["DisableImageFade"] = true
+				}
+				metrics["Alert"] = nil
+				baseCanvas, err := t.Render(metrics, bf, rotOverride, false)
 				if err != nil {
 					return 0, 0, activeTmpl, err
 				}
-				return sendImg(img, activeTmpl)
+				metrics["Alert"] = savedAlert
+				delete(metrics, "DisableImageFade")
+
+				outCanvas := baseCanvas
+				if inSlide {
+					if slideFromImg.Bounds() == baseCanvas.Bounds() {
+						et := layout.EaseInOut(float64(now.Sub(slideStart)) / float64(sceneSlideDur))
+						outCanvas = layout.SlideLeft(slideFromImg, baseCanvas, et)
+					} else {
+						slideFromImg = nil
+					}
+				} else if slideFromImg != nil {
+					slideFromImg = nil
+				}
+				prevSceneImg = baseCanvas
+
+				deg := t.Rotate
+				if rotOverride != nil {
+					deg = *rotOverride
+				}
+				if deg == 0 && (t.Width == msn.PanelHeight && t.Height == msn.PanelWidth) {
+					deg = 90
+				}
+				panel := layout.FitCover(msn.RotateImage(outCanvas, deg), msn.PanelWidth, msn.PanelHeight)
+				layout.OverlayEdgeAlert(panel, metrics, "Alert", 2)
+				return sendImg(panel, activeTmpl)
 			}
 
 			if once {
@@ -549,8 +595,8 @@ func newRunCmd(opts *rootOpts, cfg config.Config, cfgErr error) *cobra.Command {
 
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
-			// First immediate frame after brief CPU prime.
-			time.Sleep(150 * time.Millisecond)
+			// Brief head start lets CPU sampler prime and fast poll sources (e.g. daylight) settle before frame 0.
+			time.Sleep(220 * time.Millisecond)
 			if n, dt, src, err := renderOnce(true); err == nil && !opts.jsonOut {
 				fmt.Printf("running on %s (view=%s, first frame %dB in %s)\n", dev.Port(), src, n, dt.Round(time.Millisecond))
 			} else if err != nil {

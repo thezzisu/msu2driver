@@ -178,7 +178,7 @@ func (t *Template) Render(data map[string]any, bf *font.BitmapFont, rotateOverri
 	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{bg}, image.Point{}, draw.Src)
 
 	r := image.Rect(0, 0, t.Width, t.Height)
-	drawNode(canvas, r, t.Root, data, bf)
+	drawNodeKeyed(canvas, r, t.Root, data, bf, "root")
 
 	if !applyRotate {
 		return canvas, nil
@@ -223,6 +223,10 @@ func drawBoxChrome(dst *image.RGBA, r image.Rectangle, n Node, data map[string]a
 }
 
 func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, bf *font.BitmapFont) {
+	drawNodeKeyed(dst, r, n, data, bf, "root")
+}
+
+func drawNodeKeyed(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, bf *font.BitmapFont, key string) {
 	if r.Empty() {
 		return
 	}
@@ -237,13 +241,13 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 	case "spacer", "rect":
 		return
 	case "stack":
-		for _, ch := range n.Children {
-			drawNode(dst, inner, ch, data, bf)
+		for i, ch := range n.Children {
+			drawNodeKeyed(dst, inner, ch, data, bf, key+".s"+strconv.Itoa(i))
 		}
 	case "column":
-		layoutLinear(dst, inner, n, data, bf, true)
+		layoutLinear(dst, inner, n, data, bf, true, key)
 	case "row":
-		layoutLinear(dst, inner, n, data, bf, false)
+		layoutLinear(dst, inner, n, data, bf, false, key)
 	case "text":
 		s := evalText(n.Text, data)
 		col := resolveColor(n.Color, color.RGBA{230, 238, 250, 255}, n.Value, n.Rules, data)
@@ -385,7 +389,8 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 		if p == "" {
 			return
 		}
-		im, err := loadAnimatedFrameAt(p, nowMillis(data))
+		now := nowMillis(data)
+		im, err := loadAnimatedFrameAt(p, now)
 		if err != nil {
 			return
 		}
@@ -393,6 +398,12 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 			im = cropSubImage(im, n.Crop[0], n.Crop[1], n.Crop[2], n.Crop[3])
 		}
 		fitted := FitCover(im, inner.Dx(), inner.Dy())
+		disableFade, _ := data["DisableImageFade"].(bool)
+		if !disableFade {
+			fitted = applyImageCrossFade(key, p, fitted, now)
+		} else {
+			recordImageFrame(key, p, fitted)
+		}
 		draw.Draw(dst, inner, fitted, image.Point{}, draw.Over)
 	case "indicators":
 		items := extractIndicators(n.DataKey, data)
@@ -403,8 +414,13 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 		if scale < 1 {
 			scale = 2
 		}
+		now := nowMillis(data)
 		slotCount := len(items)
 		totalW := inner.Dx()
+		th := 7 * scale
+		ty := inner.Min.Y + (inner.Dy()-th)/2
+		clip := image.Rect(inner.Min.X, ty-1, inner.Max.X, ty+th+1)
+		rollStates := updateIndicatorRolls(key, items, now)
 		for i, item := range items {
 			x0 := inner.Min.X + (totalW*i)/slotCount
 			x1 := inner.Min.X + (totalW*(i+1))/slotCount
@@ -430,9 +446,21 @@ func drawNode(dst *image.RGBA, r image.Rectangle, n Node, data map[string]any, b
 			}
 			dy := inner.Min.Y + (inner.Dy()-dotSz)/2
 			drawPixelDot(dst, gx, dy, dotSz, col)
-			th := 7 * scale
-			ty := inner.Min.Y + (inner.Dy()-th)/2
-			drawCompactDigits(dst, bf, gx+dotSz+gap, ty, txt, col, scale, 1)
+			tx := gx + dotSz + gap
+			if rs := rollStates[i]; rs.active {
+				ep := EaseInOut(rs.progress)
+				dir := -1 // increase rolls upward
+				if item.Count < rs.oldCount {
+					dir = 1
+				}
+				span := th + 2
+				shift := int(math.Round(ep * float64(span)))
+				oldTxt := strconv.Itoa(rs.oldCount)
+				drawCompactDigitsClipped(dst, bf, clip, tx, ty+dir*shift, oldTxt, col, scale, 1)
+				drawCompactDigitsClipped(dst, bf, clip, tx, ty-dir*(span-shift), txt, col, scale, 1)
+			} else {
+				drawCompactDigits(dst, bf, tx, ty, txt, col, scale, 1)
+			}
 		}
 	case "edge_alert":
 		al, ok := extractAlert(n.DataKey, data)
@@ -570,7 +598,7 @@ func measureNatural(n Node, bf *font.BitmapFont, data map[string]any, vertical b
 	}
 }
 
-func layoutLinear(dst *image.RGBA, area image.Rectangle, n Node, data map[string]any, bf *font.BitmapFont, vertical bool) {
+func layoutLinear(dst *image.RGBA, area image.Rectangle, n Node, data map[string]any, bf *font.BitmapFont, vertical bool, key string) {
 	count := len(n.Children)
 	if count == 0 {
 		return
@@ -661,7 +689,7 @@ func layoutLinear(dst *image.RGBA, area image.Rectangle, n Node, data map[string
 			}
 			cr = image.Rect(x0, area.Min.Y, x1, area.Max.Y)
 		}
-		drawNode(dst, cr, ch, data, bf)
+		drawNodeKeyed(dst, cr, ch, data, bf, key+".c"+strconv.Itoa(i))
 		pos += sizes[i] + betweenGap
 	}
 }
@@ -1019,8 +1047,12 @@ var compactDigitOverrides = map[rune][]string{
 }
 
 func drawCompactDigits(dst *image.RGBA, bf *font.BitmapFont, x, y int, s string, col color.RGBA, scale, gap int) {
+	drawCompactDigitsClipped(dst, bf, dst.Bounds(), x, y, s, col, scale, gap)
+}
+
+func drawCompactDigitsClipped(dst *image.RGBA, bf *font.BitmapFont, bounds image.Rectangle, x, y int, s string, col color.RGBA, scale, gap int) {
+	bounds = bounds.Intersect(dst.Bounds())
 	cx := x
-	bounds := dst.Bounds()
 	for i, r := range s {
 		if rows, ok := compactDigitOverrides[r]; ok && len(rows) > 0 {
 			if i > 0 {
@@ -1081,6 +1113,111 @@ func drawCompactDigits(dst *image.RGBA, bf *font.BitmapFont, x, y int, s string,
 		}
 		cx += g.W * scale
 	}
+}
+
+const (
+	expressionFadeDurMs = 280
+	indicatorRollDurMs  = 240
+)
+
+type imageFadeEntry struct {
+	lastPath  string
+	lastFrame *image.RGBA
+	prevFrame *image.RGBA
+	fadeStart int64
+}
+
+type indSlotState struct {
+	curCount  int
+	oldCount  int
+	rollStart int64
+}
+
+type indRollView struct {
+	active   bool
+	oldCount int
+	progress float64
+}
+
+var (
+	uiAnimMu      sync.Mutex
+	imageFades    = map[string]*imageFadeEntry{}
+	indicatorAnim = map[string][]indSlotState{}
+)
+
+func recordImageFrame(key, path string, cur *image.RGBA) {
+	cp := image.NewRGBA(cur.Bounds())
+	copy(cp.Pix, cur.Pix)
+	uiAnimMu.Lock()
+	imageFades[key] = &imageFadeEntry{lastPath: path, lastFrame: cp}
+	uiAnimMu.Unlock()
+}
+
+func applyImageCrossFade(key, path string, cur *image.RGBA, nowMs int64) *image.RGBA {
+	cp := image.NewRGBA(cur.Bounds())
+	copy(cp.Pix, cur.Pix)
+
+	uiAnimMu.Lock()
+	defer uiAnimMu.Unlock()
+	st, ok := imageFades[key]
+	if !ok {
+		imageFades[key] = &imageFadeEntry{lastPath: path, lastFrame: cp}
+		return cur
+	}
+	if path != st.lastPath {
+		if st.lastFrame != nil && st.lastFrame.Bounds() == cur.Bounds() {
+			st.prevFrame = st.lastFrame
+			st.fadeStart = nowMs
+		}
+		st.lastPath = path
+	}
+	st.lastFrame = cp
+	if st.prevFrame == nil {
+		return cur
+	}
+	elapsed := nowMs - st.fadeStart
+	if elapsed >= expressionFadeDurMs || elapsed < 0 {
+		st.prevFrame = nil
+		return cur
+	}
+	t := EaseInOut(float64(elapsed) / float64(expressionFadeDurMs))
+	return CrossFade(st.prevFrame, cur, t)
+}
+
+func updateIndicatorRolls(key string, items []IndicatorItem, nowMs int64) []indRollView {
+	views := make([]indRollView, len(items))
+	uiAnimMu.Lock()
+	defer uiAnimMu.Unlock()
+	prev := indicatorAnim[key]
+	next := make([]indSlotState, len(items))
+	for i, it := range items {
+		ns := indSlotState{curCount: it.Count}
+		if i < len(prev) {
+			ps := prev[i]
+			if it.Count != ps.curCount && ps.curCount > 0 {
+				ns.oldCount = ps.curCount
+				ns.rollStart = nowMs
+			} else if ps.rollStart > 0 && nowMs-ps.rollStart < indicatorRollDurMs && nowMs >= ps.rollStart {
+				ns.oldCount = ps.oldCount
+				ns.rollStart = ps.rollStart
+			}
+		}
+		if ns.rollStart > 0 {
+			elapsed := nowMs - ns.rollStart
+			if elapsed >= 0 && elapsed < indicatorRollDurMs {
+				views[i] = indRollView{
+					active:   true,
+					oldCount: ns.oldCount,
+					progress: float64(elapsed) / float64(indicatorRollDurMs),
+				}
+			} else {
+				ns.rollStart = 0
+			}
+		}
+		next[i] = ns
+	}
+	indicatorAnim[key] = next
+	return views
 }
 
 func cropSubImage(src image.Image, x, y, w, h int) image.Image {
